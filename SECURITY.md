@@ -6,8 +6,8 @@ Security fixes are applied to the latest release line on `main`.
 
 | Version | Supported |
 | --- | --- |
-| 1.2.x | Yes |
-| 1.1.x | Best effort |
+| 2.x Rust | Yes |
+| 1.2.x Python | Best effort |
 | Older | No |
 
 ## Reporting a vulnerability
@@ -43,8 +43,9 @@ Primary threats considered:
 - Non-loopback `Host` headers rejected to reduce DNS rebinding risk
 - Browser cross-site requests rejected when browser security headers identify them
 - Streaming responses use explicit connection close so clients receive correct end-of-response framing
-- Custom upstream validation for scheme, credentials, hostname resolution, IP classification, query strings, and fragments
-- Link-local, multicast, reserved, and unspecified destination addresses rejected
+- Custom upstream validation for scheme, credentials, hostname resolution, IP classification, path parameters, query strings, and fragments
+- Custom upstream DNS answers pinned after validation to reduce validation-to-connect mismatch risk
+- Link-local, multicast, reserved, and unspecified destination addresses rejected, including IPv4-mapped IPv6 forms
 - HTTP redirects disabled
 - Plain HTTP rejected for public destinations unless explicitly enabled
 - Request body limit of 1 MiB
@@ -52,6 +53,7 @@ Primary threats considered:
 - Upstream error passthrough limit of 4 KiB
 - Bearer token redaction in upstream error bodies
 - State directory mode `0700` and state files mode `0600`
+- OpenCode credential files readable by group or other users are refused by the Rust implementation
 - systemd user unit uses `NoNewPrivileges=true` and `PrivateTmp=true`
 
 ## Operational guidance

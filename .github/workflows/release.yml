@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  static-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static release binary
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl --bin ollama-bridge
+      - name: Verify static binary
+        run: |
+          file target/x86_64-unknown-linux-musl/release/ollama-bridge
+          if ldd target/x86_64-unknown-linux-musl/release/ollama-bridge 2>&1 | grep -Eq "not a dynamic executable|statically linked"; then
+            echo "static binary verified"
+          else
+            echo "binary is not static" >&2
+            exit 1
+          fi
+      - name: Package release artifact
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/ollama-bridge dist/ollama-bridge-x86_64-unknown-linux-musl
+          chmod +x dist/ollama-bridge-x86_64-unknown-linux-musl
+          sha256sum dist/ollama-bridge-x86_64-unknown-linux-musl > dist/ollama-bridge-x86_64-unknown-linux-musl.sha256
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

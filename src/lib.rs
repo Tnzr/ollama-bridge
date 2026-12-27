@@ -1082,6 +1082,19 @@ fn redacted_json_value(value: &Value) -> Value {
         .unwrap_or_else(|_| json!({"error": "upstream error redacted"}))
 }
 
+fn ollama_error_value(chunk: &Value) -> Value {
+    let error = chunk.get("error").cloned().unwrap_or(Value::Null);
+    let message = if let Some(message) = error.as_str() {
+        message.to_string()
+    } else if let Some(message) = error.get("message").and_then(Value::as_str) {
+        message.to_string()
+    } else {
+        serde_json::to_string(&error).unwrap_or_else(|_| "upstream error".to_string())
+    };
+    let redacted = redact_bytes(message.as_bytes());
+    json!({"error": String::from_utf8_lossy(&redacted).into_owned()})
+}
+
 #[derive(Debug)]
 pub struct SseOllamaTransformer {
     buffer: BytesMut,
@@ -1153,7 +1166,7 @@ impl SseOllamaTransformer {
         };
         if chunk.get("error").is_some() {
             self.saw_error = true;
-            out.push(redacted_json_value(&chunk));
+            out.push(ollama_error_value(&chunk));
             return out;
         }
         if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {

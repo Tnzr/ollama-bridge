@@ -251,10 +251,13 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _connect_to_validated_address(connection):
+def _connect_to_validated_address(connection, require_non_public=False):
     addrs = []
     seen = set()
-    for addr in validate_destination_addresses(connection.host):
+    resolved = validate_destination_addresses(connection.host)
+    if require_non_public and any(addr.is_global for addr in resolved):
+        raise ConfigError("plain HTTP upstream DNS now resolves to a public address")
+    for addr in resolved:
         key = str(addr)
         if key not in seen:
             seen.add(key)
@@ -283,7 +286,7 @@ def _connect_to_validated_address(connection):
 
 class ValidatedHTTPConnection(http.client.HTTPConnection):
     def connect(self):
-        _connect_to_validated_address(self)
+        _connect_to_validated_address(self, require_non_public=not CFG.allow_insecure_http)
 
 
 class ValidatedHTTPSConnection(http.client.HTTPSConnection):
@@ -303,7 +306,7 @@ class ValidatedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(ValidatedHTTPSConnection, req)
 
 
-OPENER = urllib.request.build_opener(NoRedirectHandler(), ValidatedHTTPHandler(), ValidatedHTTPSHandler())
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler(), ValidatedHTTPHandler(), ValidatedHTTPSHandler())
 
 
 def read_limited(stream, limit):

@@ -187,6 +187,29 @@ class ProxyIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(FakeUpstream.last_payload["tools"], tools)
         self.assertEqual(data["message"]["tool_calls"][0]["function"]["name"], "lookup")
+        self.assertEqual(data["message"]["tool_calls"][0]["function"]["arguments"], {})
+
+    def test_ollama_tool_followup_gain_openai_ids_and_string_arguments(self):
+        payload = {
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": "lookup", "arguments": {"city": "Paris"}}}]},
+                {"role": "tool", "tool_name": "lookup", "content": "18C"},
+            ]
+        }
+        out = main.ollama_chat_to_openai(payload)
+        call = out["messages"][0]["tool_calls"][0]
+        self.assertEqual(call["function"]["arguments"], '{"city":"Paris"}')
+        self.assertTrue(call["id"])
+        self.assertEqual(out["messages"][1]["tool_call_id"], call["id"])
+        self.assertNotIn("tool_name", out["messages"][1])
+
+    def test_streamed_tool_call_is_not_repeated_in_final_record(self):
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        status, body = self.post_json("/api/chat", {"messages": [], "tools": tools, "stream": True})
+        lines = [json.loads(line) for line in body.decode().splitlines()]
+        self.assertEqual(status, 200)
+        self.assertIn("tool_calls", lines[0]["message"])
+        self.assertNotIn("tool_calls", lines[-1]["message"])
 
     def test_explicit_remote_mode_allows_remote_host_header(self):
         old = main.CFG.allow_remote

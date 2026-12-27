@@ -392,6 +392,8 @@ def ollama_messages_to_openai(messages):
                 function = call.get("function")
                 if not isinstance(function, dict):
                     continue
+                if not call.get("type"):
+                    call["type"] = "function"
                 if not call.get("id"):
                     call["id"] = f"call_ollama_{synthetic_id}"
                     synthetic_id += 1

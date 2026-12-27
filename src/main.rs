@@ -216,7 +216,7 @@ async fn start(args: RunArgs) -> anyhow::Result<i32> {
         command.pre_exec(|| {
             nix::unistd::setsid()
                 .map(|_| ())
-                .map_err(|errno| std::io::Error::new(std::io::ErrorKind::Other, errno))
+                .map_err(std::io::Error::other)
         });
     }
     let child = command.spawn()?;

@@ -122,7 +122,19 @@ async fn run(args: RunArgs) -> anyhow::Result<i32> {
         }
     }
     let app = ollama_bridge::build_router(config.clone())?;
-    let address = format!("{}:{}", args.host, args.port);
+    let host_part = if args.host.starts_with('[') {
+        args.host.clone()
+    } else if args
+        .host
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_ipv6())
+        .unwrap_or(false)
+    {
+        format!("[{}]", args.host)
+    } else {
+        args.host.clone()
+    };
+    let address = format!("{}:{}", host_part, args.port);
     let listener = TcpListener::bind(&address)
         .await
         .with_context(|| format!("failed to bind {address}"))?;

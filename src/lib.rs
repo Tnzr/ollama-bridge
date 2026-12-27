@@ -185,7 +185,7 @@ fn replace_bytes(body: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
 fn redact_bytes_with_secret(body: &[u8], secret: Option<&str>) -> Vec<u8> {
     let redacted = redact_bytes(body);
     match secret {
-        Some(secret) if secret.len() >= 8 => {
+        Some(secret) if !secret.is_empty() => {
             replace_bytes(&redacted, secret.as_bytes(), b"[redacted]")
         }
         _ => redacted,
@@ -2390,6 +2390,11 @@ data: [DONE]
         );
         assert!(!body.windows(16).any(|window| window == b"sk-testsecret123"));
         assert!(String::from_utf8_lossy(&body).contains("[redacted]"));
+
+        let short =
+            redact_bytes_with_secret(br#"{"error":"upstream rejected abc123"}"#, Some("abc123"));
+        assert!(!short.windows(6).any(|window| window == b"abc123"));
+        assert!(String::from_utf8_lossy(&short).contains("[redacted]"));
     }
 
     #[test]

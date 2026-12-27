@@ -713,7 +713,7 @@ def cmd_start(argv):
         return 0
     log = secure_append_file(LOGFILE)
     proc = subprocess.Popen(
-        [sys.executable, "-I", "-m", "opencode_proxy.main", "run"] + argv,
+        [sys.executable, "-m", "opencode_proxy.main", "run"] + argv,
         stdout=log,
         stderr=log,
         stdin=subprocess.DEVNULL,

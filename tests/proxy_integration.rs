@@ -112,6 +112,7 @@ async fn proxy_config(upstream: SocketAddr) -> Config {
         default_model: "test-model".to_string(),
         timeout_secs: 10,
         allow_insecure_http: false,
+        allow_remote: false,
         dns_pins: None,
     }
 }

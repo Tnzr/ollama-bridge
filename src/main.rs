@@ -97,7 +97,7 @@ impl RunArgs {
 
 async fn build_config(args: &RunArgs) -> anyhow::Result<ollama_bridge::Config> {
     validate_listen_host(&args.host, args.allow_remote).map_err(|err| anyhow!(err.to_string()))?;
-    let config = configure(
+    let mut config = configure(
         &args.upstream,
         args.upstream_url.as_deref(),
         args.api_key_env.as_deref(),
@@ -107,6 +107,7 @@ async fn build_config(args: &RunArgs) -> anyhow::Result<ollama_bridge::Config> {
     )
     .await
     .map_err(|err| anyhow!(err.to_string()))?;
+    config.allow_remote = args.allow_remote;
     Ok(config)
 }
 

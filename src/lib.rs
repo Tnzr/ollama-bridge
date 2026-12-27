@@ -127,6 +127,7 @@ pub struct Config {
     pub default_model: String,
     pub timeout_secs: u64,
     pub allow_insecure_http: bool,
+    pub allow_remote: bool,
     pub dns_pins: Option<(String, Vec<SocketAddr>)>,
 }
 
@@ -146,6 +147,7 @@ impl Default for Config {
             default_model: spec.default_model.to_string(),
             timeout_secs: 300,
             allow_insecure_http: false,
+            allow_remote: false,
             dns_pins: None,
         }
     }
@@ -467,11 +469,15 @@ fn host_without_port(value: &str) -> &str {
 }
 
 pub fn trusted_local_request(headers: &HeaderMap) -> bool {
+    trusted_local_request_mode(headers, false)
+}
+
+fn trusted_local_request_mode(headers: &HeaderMap, allow_remote: bool) -> bool {
     if let Some(host) = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
     {
-        if !is_loopback_host(host_without_port(host)) {
+        if !allow_remote && !is_loopback_host(host_without_port(host)) {
             return false;
         }
     }
@@ -520,8 +526,8 @@ fn error_response(message: impl Into<String>, status: StatusCode) -> Response {
     json_response(json!({"error": message.into()}), status)
 }
 
-fn unauthorized_if_needed(headers: &HeaderMap) -> Option<Response> {
-    if trusted_local_request(headers) {
+fn unauthorized_if_needed(headers: &HeaderMap, allow_remote: bool) -> Option<Response> {
+    if trusted_local_request_mode(headers, allow_remote) {
         None
     } else {
         Some(error_response(
@@ -740,7 +746,7 @@ async fn get_handler(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
-    if let Some(response) = unauthorized_if_needed(&headers) {
+    if let Some(response) = unauthorized_if_needed(&headers, state.config.allow_remote) {
         return response;
     }
     handle_get(&state, uri.path()).await
@@ -1493,7 +1499,7 @@ async fn post_handler(
     uri: axum::http::Uri,
     bytes: Bytes,
 ) -> Response {
-    if let Some(response) = unauthorized_if_needed(&headers) {
+    if let Some(response) = unauthorized_if_needed(&headers, state.config.allow_remote) {
         return response;
     }
     let path = uri.path().to_string();
@@ -1606,6 +1612,7 @@ pub async fn configure(
             default_model: model.unwrap_or("default").to_string(),
             timeout_secs,
             allow_insecure_http,
+            allow_remote: false,
             dns_pins: if validated.host.parse::<IpAddr>().is_ok() {
                 None
             } else {
@@ -1635,6 +1642,7 @@ pub async fn configure(
         default_model: model.unwrap_or(spec.default_model).to_string(),
         timeout_secs,
         allow_insecure_http,
+        allow_remote: false,
         dns_pins: None,
     })
 }

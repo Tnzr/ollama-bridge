@@ -46,6 +46,7 @@ Primary threats considered:
 - Custom upstream validation for scheme, credentials, hostname resolution, IP classification, query strings, and fragments
 - Link-local, multicast, reserved, and unspecified destination addresses rejected
 - HTTP redirects disabled
+- Environment HTTP(S) proxy settings bypassed so upstream resolution and destination validation stay under the bridge's control
 - Plain HTTP rejected for public destinations unless explicitly enabled
 - Request body limit of 1 MiB
 - Upstream response limit of 20 MiB

@@ -109,8 +109,11 @@ def _warn(message):
     print(f"[proxy] warning: {message}", file=sys.stderr)
 
 
-def _redact_bytes(body):
-    return TOKEN_RE.sub(rb"\1[redacted]", body)
+def _redact_bytes(body, secret=None):
+    body = TOKEN_RE.sub(rb"\1[redacted]", body)
+    if secret:
+        body = body.replace(secret.encode(), b"[redacted]")
+    return body
 
 
 def secure_mkdir(path, mode=0o700):
@@ -323,7 +326,7 @@ def upstream_request(path, payload, method="POST"):
             body = read_limited(e, MAX_ERROR_BYTES)
         except Exception:
             body = b'{"error":"upstream returned an unreadable error"}'
-        return e.code, _redact_bytes(body)
+        return e.code, _redact_bytes(body, CFG.api_key)
     except Exception as e:
         return 502, json.dumps({"error": f"upstream request failed: {e.__class__.__name__}"}).encode()
 
@@ -438,7 +441,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def _passthrough_error(self, status, body):
-        body = _redact_bytes(body[:MAX_ERROR_BYTES])
+        body = _redact_bytes(body[:MAX_ERROR_BYTES], CFG.api_key)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

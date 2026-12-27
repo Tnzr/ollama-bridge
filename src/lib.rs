@@ -1194,6 +1194,7 @@ async fn post_handler(
 pub fn build_router(config: Config) -> anyhow::Result<Router> {
     validate_config(&config)?;
     let mut client_builder = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(config.timeout_secs));
     if let Some((host, addrs)) = &config.dns_pins {

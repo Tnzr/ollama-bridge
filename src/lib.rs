@@ -1874,6 +1874,78 @@ data: [DONE]
     }
 
     #[test]
+    fn openai_json_fallback_preserves_choices_tool_indexes_and_usage() {
+        let data = json!({
+            "id": "chatcmpl-json",
+            "created": 10,
+            "model": "model-x",
+            "choices": [
+                {"index": 0, "message": {"role":"assistant", "content":"first"}, "finish_reason":"stop"},
+                {"index": 1, "message": {"role":"assistant", "tool_calls":[{"id":"call-1","type":"function","function":{"name":"tool","arguments":"{}"}}]}, "finish_reason":"tool_calls"}
+            ],
+            "usage": {"completion_tokens": 4, "prompt_tokens": 5}
+        });
+        let body = openai_json_fallback_body(&data, "model-x", true);
+        let chunks: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|line| *line != "[DONE]")
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "first");
+        assert_eq!(chunks[1]["choices"][0]["index"], 1);
+        assert_eq!(
+            chunks[1]["choices"][0]["delta"]["tool_calls"][0]["index"],
+            0
+        );
+        assert_eq!(chunks[2]["choices"], json!([]));
+        assert_eq!(chunks[2]["usage"]["completion_tokens"], 4);
+        assert!(body.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn openai_json_fallback_reports_json_errors() {
+        let data = json!({"error": {"message": "Bearer abcdef1234567890 failed"}});
+        let body = openai_json_fallback_body(&data, "model-x", true);
+        assert!(body.contains("\"error\""));
+        assert!(!body.contains("abcdef1234567890"));
+        assert!(!body.contains("chat.completion.chunk"));
+    }
+
+    #[test]
+    fn sse_boundaries_support_lf_crlf_cr_and_mixed_endings() {
+        let mut transformer = SseOllamaTransformer::new("model-x", false);
+        let events = transformer.push(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\r\rdata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\r\ndata: [DONE]\r\n\r\n",
+        );
+        assert!(events
+            .iter()
+            .any(|value| value["message"]["content"] == "a"));
+        assert!(events
+            .iter()
+            .any(|value| value["message"]["content"] == "b"));
+        assert!(events.iter().any(|value| value["done"] == true));
+    }
+
+    #[test]
+    fn ollama_error_events_are_flat_strings() {
+        let mut transformer = SseOllamaTransformer::new("model-x", false);
+        let events = transformer.push(
+            br#"data: {"error":{"message":"Bearer abcdef1234567890 failed","type":"upstream"}}
+
+"#,
+        );
+        assert_eq!(events.len(), 1);
+        assert!(events[0]["error"].is_string());
+        assert!(!events[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("abcdef1234567890"));
+        assert!(events[0]["error"].as_str().unwrap().contains("[redacted]"));
+    }
+
+    #[test]
     fn sse_error_events_are_redacted() {
         let mut filter = SsePassThroughFilter::default();
         let events = filter.push(

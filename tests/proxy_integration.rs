@@ -332,7 +332,7 @@ async fn json_only_upstream_is_synthesized_for_streaming_clients() {
 
     let response = client()
         .post(format!("http://{proxy_addr}/v1/chat/completions"))
-        .json(&json!({"model":"json-only","messages":[],"stream":true}))
+        .json(&json!({"model":"json-only","messages":[],"stream":true,"stream_options":{"include_usage":true}}))
         .send()
         .await
         .unwrap();
@@ -341,6 +341,8 @@ async fn json_only_upstream_is_synthesized_for_streaming_clients() {
     assert!(text.contains("chat.completion.chunk"));
     assert!(text.contains("proxied"));
     assert!(text.contains("data: [DONE]"));
+    assert!(text.contains("\"choices\":[]"));
+    assert!(text.contains("\"completion_tokens\":1"));
 
     let response = client()
         .post(format!("http://{proxy_addr}/api/chat"))
@@ -352,6 +354,15 @@ async fn json_only_upstream_is_synthesized_for_streaming_clients() {
     let text = response.text().await.unwrap();
     assert!(text.contains("\"content\":\"proxied\""));
     assert!(text.contains("\"done\":true"));
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let final_record = records
+        .iter()
+        .find(|value| value["done"] == true)
+        .expect("final record");
+    assert_eq!(final_record["message"]["content"], "");
 }
 
 #[tokio::test]

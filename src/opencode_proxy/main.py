@@ -425,8 +425,10 @@ def openai_tool_calls_to_ollama(tool_calls):
             try:
                 parsed = json.loads(arguments)
             except json.JSONDecodeError:
-                parsed = {}
-            function["arguments"] = parsed if isinstance(parsed, dict) else {}
+                raise ValueError("upstream returned malformed tool arguments")
+            if not isinstance(parsed, dict):
+                raise ValueError("upstream returned non-object tool arguments")
+            function["arguments"] = parsed
     return converted
 
 
@@ -452,11 +454,12 @@ def openai_resp_to_ollama(data, model):
     tool_calls = None
     try:
         upstream_message = data["choices"][0]["message"]
+    except Exception:
+        upstream_message = {}
+    if isinstance(upstream_message, dict):
         content = upstream_message.get("content") or ""
         if upstream_message.get("tool_calls"):
             tool_calls = openai_tool_calls_to_ollama(upstream_message["tool_calls"])
-    except Exception:
-        pass
     usage = data.get("usage") or {}
     message = {"role": "assistant", "content": content}
     if tool_calls:
@@ -663,7 +666,10 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(body)
         except json.JSONDecodeError:
             return self._send_json({"error": "upstream returned invalid JSON"}, 502)
-        final = openai_resp_to_ollama(data, model)
+        try:
+            final = openai_resp_to_ollama(data, model)
+        except ValueError as e:
+            return self._send_json({"error": str(e)}, 502)
         if path == "/api/generate":
             content = final.pop("message")["content"]
             final["response"] = content

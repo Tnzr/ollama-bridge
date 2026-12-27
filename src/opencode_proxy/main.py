@@ -5,6 +5,8 @@ Zero runtime dependencies: Python 3.8+ standard library only.
 """
 
 import argparse
+import errno
+import http.client
 import ipaddress
 import json
 import os
@@ -183,6 +185,21 @@ def _addresses_for_host(hostname):
     return addrs
 
 
+def validate_destination_addresses(hostname):
+    addrs = _addresses_for_host(hostname)
+    dangerous = [
+        str(addr)
+        for addr in addrs
+        if addr.is_unspecified or addr.is_multicast or addr.is_link_local or addr.is_reserved
+    ]
+    if dangerous:
+        raise ConfigError(
+            "upstream host resolves to a link-local, multicast, reserved, or unspecified address: "
+            + ", ".join(sorted(set(dangerous)))
+        )
+    return addrs
+
+
 def validate_upstream_url(url, allow_insecure_http=False):
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
@@ -198,19 +215,8 @@ def validate_upstream_url(url, allow_insecure_http=False):
     except ValueError as e:
         raise ConfigError(f"upstream URL has an invalid port: {e}")
 
-    addrs = _addresses_for_host(parsed.hostname)
-    dangerous = []
-    non_public = []
-    for addr in addrs:
-        if addr.is_unspecified or addr.is_multicast or addr.is_link_local or addr.is_reserved:
-            dangerous.append(str(addr))
-        elif not addr.is_global:
-            non_public.append(str(addr))
-    if dangerous:
-        raise ConfigError(
-            "upstream URL resolves to a link-local, multicast, reserved, or unspecified address: "
-            + ", ".join(sorted(set(dangerous)))
-        )
+    addrs = validate_destination_addresses(parsed.hostname)
+    non_public = [str(addr) for addr in addrs if not addr.is_global]
     only_non_public = bool(non_public) and len(non_public) == len(addrs)
     if parsed.scheme == "http" and not allow_insecure_http and not only_non_public:
         raise ConfigError("plain HTTP is only allowed for loopback/private upstreams or with --allow-insecure-http")
@@ -238,7 +244,59 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-OPENER = urllib.request.build_opener(NoRedirectHandler())
+def _connect_to_validated_address(connection):
+    addrs = []
+    seen = set()
+    for addr in validate_destination_addresses(connection.host):
+        key = str(addr)
+        if key not in seen:
+            seen.add(key)
+            addrs.append(addr)
+    last_error = None
+    for addr in addrs:
+        try:
+            connection.sock = connection._create_connection(
+                (str(addr), connection.port), connection.timeout, connection.source_address
+            )
+            break
+        except OSError as e:
+            last_error = e
+    else:
+        if last_error is not None:
+            raise last_error
+        raise ConfigError(f"upstream host {connection.host!r} has no usable IP addresses")
+    try:
+        connection.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError as e:
+        if e.errno != errno.ENOPROTOOPT:
+            raise
+    if connection._tunnel_host:
+        connection._tunnel()
+
+
+class ValidatedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        _connect_to_validated_address(self)
+
+
+class ValidatedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        _connect_to_validated_address(self)
+        server_hostname = self._tunnel_host or self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class ValidatedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(ValidatedHTTPConnection, req)
+
+
+class ValidatedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(ValidatedHTTPSConnection, req)
+
+
+OPENER = urllib.request.build_opener(NoRedirectHandler(), ValidatedHTTPHandler(), ValidatedHTTPSHandler())
 
 
 def read_limited(stream, limit):

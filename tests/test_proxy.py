@@ -211,6 +211,8 @@ class ProxyIntegrationTests(unittest.TestCase):
         calls[0]["function"]["arguments"] = '["not-an-object"]'
         with self.assertRaises(ValueError):
             main.openai_tool_calls_to_ollama(calls)
+        with self.assertRaises(ValueError):
+            main.openai_tool_calls_to_ollama(1)
 
     def test_streamed_tool_call_is_not_repeated_in_final_record(self):
         tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]

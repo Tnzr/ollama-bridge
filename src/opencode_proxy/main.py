@@ -413,6 +413,8 @@ def ollama_messages_to_openai(messages):
 
 
 def openai_tool_calls_to_ollama(tool_calls):
+    if not isinstance(tool_calls, list):
+        raise ValueError("upstream returned malformed tool calls")
     converted = copy.deepcopy(tool_calls)
     for call in converted:
         if not isinstance(call, dict):

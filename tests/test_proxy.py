@@ -200,8 +200,17 @@ class ProxyIntegrationTests(unittest.TestCase):
         call = out["messages"][0]["tool_calls"][0]
         self.assertEqual(call["function"]["arguments"], '{"city":"Paris"}')
         self.assertTrue(call["id"])
+        self.assertEqual(call["type"], "function")
         self.assertEqual(out["messages"][1]["tool_call_id"], call["id"])
         self.assertNotIn("tool_name", out["messages"][1])
+
+    def test_malformed_tool_arguments_are_rejected(self):
+        calls = [{"type": "function", "function": {"name": "lookup", "arguments": "not-json"}}]
+        with self.assertRaises(ValueError):
+            main.openai_tool_calls_to_ollama(calls)
+        calls[0]["function"]["arguments"] = '["not-an-object"]'
+        with self.assertRaises(ValueError):
+            main.openai_tool_calls_to_ollama(calls)
 
     def test_streamed_tool_call_is_not_repeated_in_final_record(self):
         tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]

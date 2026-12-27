@@ -378,6 +378,9 @@ def ollama_chat_to_openai(payload):
         "messages": payload.get("messages", []),
         "stream": bool(payload.get("stream", True)),
     }
+    for key in ("tools", "tool_choice"):
+        if key in payload:
+            out[key] = payload[key]
     opts = payload.get("options") or {}
     if "temperature" in opts:
         out["temperature"] = opts["temperature"]
@@ -388,15 +391,22 @@ def ollama_chat_to_openai(payload):
 
 def openai_resp_to_ollama(data, model):
     content = ""
+    tool_calls = None
     try:
-        content = data["choices"][0]["message"].get("content") or ""
+        upstream_message = data["choices"][0]["message"]
+        content = upstream_message.get("content") or ""
+        if upstream_message.get("tool_calls"):
+            tool_calls = upstream_message["tool_calls"]
     except Exception:
         pass
     usage = data.get("usage") or {}
+    message = {"role": "assistant", "content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
     return {
         "model": model,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "message": {"role": "assistant", "content": content},
+        "message": message,
         "done": True,
         "done_reason": "stop",
         "total_duration": 0,

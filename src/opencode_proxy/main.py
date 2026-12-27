@@ -99,6 +99,7 @@ class Config:
     default_model = UPSTREAMS["opencode"]["default_model"]
     timeout = 300
     allow_insecure_http = False
+    allow_remote = False
 
 
 CFG = Config()
@@ -484,7 +485,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _trusted_local_request(self):
         host = self.headers.get("Host")
-        if host and not is_loopback_host(self._host_without_port(host)):
+        if host and not CFG.allow_remote and not is_loopback_host(self._host_without_port(host)):
             return False
         origin = self.headers.get("Origin")
         if origin:
@@ -661,6 +662,7 @@ def serve(argv=None):
     args = parser.parse_args(argv)
     try:
         validate_listen_host(args.host, args.allow_remote)
+        CFG.allow_remote = args.allow_remote
         configure(args)
     except ConfigError as e:
         print(f"[proxy] error: {e}", file=sys.stderr)

@@ -198,6 +198,7 @@ The proxy is local-first:
 - Custom upstream URLs must be HTTP or HTTPS, cannot contain credentials, and cannot include parameters, query strings, or fragments.
 - Redirects are not followed, so an upstream cannot silently redirect the proxy to an unvalidated host.
 - Custom upstream DNS answers are validated and pinned before use.
+- Environment proxy settings are not used for upstream requests, because a proxy would receive the final destination resolution outside this bridge's SSRF controls.
 - Requests with a non-loopback `Host` header are rejected to reduce DNS rebinding risk.
 - Browser cross-site requests are rejected when `Origin` or `Sec-Fetch-Site` identifies them, reducing CSRF risk without changing normal API clients.
 - Streaming responses close their connection explicitly so HTTP/1.1 clients can detect completion.

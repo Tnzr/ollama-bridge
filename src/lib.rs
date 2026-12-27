@@ -1220,17 +1220,30 @@ impl SseOllamaTransformer {
 }
 
 fn find_sse_boundary(buffer: &BytesMut) -> Option<(usize, usize)> {
+    fn line_ending_len(bytes: &[u8], position: usize) -> usize {
+        match bytes.get(position) {
+            Some(b'\r') if bytes.get(position + 1) == Some(&b'\n') => 2,
+            Some(b'\r') | Some(b'\n') => 1,
+            _ => 0,
+        }
+    }
+
     let bytes = buffer.as_ref();
-    bytes
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|position| (position, 2))
-        .or_else(|| {
-            bytes
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|position| (position, 4))
-        })
+    let mut position = 0;
+    while position < bytes.len() {
+        let first = line_ending_len(bytes, position);
+        if first == 0 {
+            position += 1;
+            continue;
+        }
+        let second_position = position + first;
+        let second = line_ending_len(bytes, second_position);
+        if second != 0 {
+            return Some((position, first + second));
+        }
+        position = second_position;
+    }
+    None
 }
 
 fn ollama_final_from_openai(data: &Value, model: &str, generate: bool) -> Value {

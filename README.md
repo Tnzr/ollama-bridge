@@ -14,6 +14,7 @@ The Rust implementation is the primary implementation. It is dependency audited 
 - True asynchronous upstream streaming
 - OpenAI server-sent events passed through incrementally
 - Ollama NDJSON generated incrementally from upstream SSE chunks
+- Ollama tool calling translated to and from OpenAI-compatible tool calls
 - Provider presets for OpenCode Zen, DeepSeek, NVIDIA NIM, OpenRouter, Kilo Code AI Gateway, and OpenAI
 - Custom OpenAI-compatible upstreams for local or private inference servers
 - Loopback-only listener by default
@@ -21,7 +22,7 @@ The Rust implementation is the primary implementation. It is dependency audited 
 - Owner-only state, pid, log, service, and credential files (`0600`, directories `0700`)
 - Credential files readable by group or other users are refused
 - Request and response size limits
-- Bearer token redaction in upstream error responses
+- Bearer token and configured API key redaction in upstream error responses
 - systemd user service installation for login startup
 
 ## Install

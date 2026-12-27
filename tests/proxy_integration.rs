@@ -30,17 +30,28 @@ async fn spawn_server(app: Router) -> SocketAddr {
 }
 
 fn non_streaming_response(payload: &Value) -> Value {
-    json!({
+    let mut response = json!({
         "id": "chatcmpl-test",
         "created": 1,
         "model": payload.get("model").cloned().unwrap_or_else(|| json!("test-model")),
         "choices": [{"message": {"role": "assistant", "content": "proxied"}, "finish_reason": "stop"}],
         "usage": {"completion_tokens": 1, "prompt_tokens": 1}
-    })
+    });
+    if payload.get("model").and_then(Value::as_str) == Some("json-tool") {
+        response["choices"][0]["message"]["tool_calls"] = json!([{
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{\"city\":\"Paris\"}"}
+        }]);
+        response["choices"][0]["finish_reason"] = json!("tool_calls");
+    }
+    response
 }
 
 async fn upstream_chat(State(state): State<UpstreamState>, Json(payload): Json<Value>) -> Response {
-    if payload.get("model").and_then(Value::as_str) == Some("json-only") {
+    if payload.get("model").and_then(Value::as_str) == Some("json-only")
+        || payload.get("model").and_then(Value::as_str) == Some("json-tool")
+    {
         return Json(non_streaming_response(&payload)).into_response();
     }
     if payload.get("model").and_then(Value::as_str) == Some("redirect-me") {
@@ -387,4 +398,41 @@ async fn openai_stream_options_are_forwarded() {
     release_tx.send(()).unwrap();
     let text = response.text().await.unwrap();
     assert!(text.contains("\"completion_tokens\":2"));
+}
+
+#[tokio::test]
+async fn ollama_json_fallback_preserves_tool_calls_once() {
+    let (release_tx, release_rx) = oneshot::channel();
+    drop(release_tx);
+    let upstream_addr = spawn_server(upstream_app(release_rx)).await;
+    let proxy_addr = spawn_server(build_router(proxy_config(upstream_addr).await).unwrap()).await;
+
+    let response = client()
+        .post(format!("http://{proxy_addr}/api/chat"))
+        .json(&json!({"model":"json-tool","messages":[],"tools":[],"stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let records: Vec<Value> = response
+        .text()
+        .await
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let tool_records: Vec<&Value> = records
+        .iter()
+        .filter(|value| value["message"]["tool_calls"].is_array())
+        .collect();
+    assert_eq!(tool_records.len(), 1);
+    assert_eq!(
+        tool_records[0]["message"]["tool_calls"][0]["function"]["arguments"],
+        json!({"city":"Paris"})
+    );
+    let final_record = records
+        .iter()
+        .find(|value| value["done"] == true)
+        .expect("final record");
+    assert!(final_record["message"].get("tool_calls").is_none());
 }

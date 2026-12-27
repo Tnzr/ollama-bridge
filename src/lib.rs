@@ -164,6 +164,34 @@ pub fn redact_bytes(body: &[u8]) -> Vec<u8> {
     token_re.replace_all(body, &b"$1[redacted]"[..]).to_vec()
 }
 
+fn replace_bytes(body: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return body.to_vec();
+    }
+    let mut out = Vec::with_capacity(body.len());
+    let mut position = 0;
+    while position < body.len() {
+        if body[position..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            position += needle.len();
+        } else {
+            out.push(body[position]);
+            position += 1;
+        }
+    }
+    out
+}
+
+fn redact_bytes_with_secret(body: &[u8], secret: Option<&str>) -> Vec<u8> {
+    let redacted = redact_bytes(body);
+    match secret {
+        Some(secret) if secret.len() >= 8 => {
+            replace_bytes(&redacted, secret.as_bytes(), b"[redacted]")
+        }
+        _ => redacted,
+    }
+}
+
 pub fn secure_mkdir(path: &std::path::Path, mode: u32) -> anyhow::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -553,14 +581,14 @@ async fn read_limited_response(
     Ok(out)
 }
 
-async fn upstream_error(response: reqwest::Response) -> Response {
+async fn upstream_error(response: reqwest::Response, secret: Option<&str>) -> Response {
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let body = match read_limited_response(response, MAX_ERROR_BYTES).await {
         Ok(body) => body,
         Err(_) => br#"{"error":"upstream returned an unreadable error"}"#.to_vec(),
     };
-    let body = redact_bytes(&body[..body.len().min(MAX_ERROR_BYTES)]);
+    let body = redact_bytes_with_secret(&body[..body.len().min(MAX_ERROR_BYTES)], secret);
     let mut response = (status, body).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -652,6 +680,133 @@ pub fn openai_models(models: &[String], upstream: &str) -> Value {
     })
 }
 
+pub fn ollama_messages_to_openai(messages: &Value) -> Value {
+    let mut converted = Vec::new();
+    let mut tool_ids: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut synthetic_id = 0usize;
+    let Some(messages) = messages.as_array() else {
+        return json!([]);
+    };
+    for raw_message in messages {
+        let mut message = raw_message.clone();
+        if let Some(object) = message.as_object_mut() {
+            if let Some(calls) = object.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls.iter_mut() {
+                    let Some(call_object) = call.as_object_mut() else {
+                        continue;
+                    };
+                    let function_is_object = call_object
+                        .get("function")
+                        .map(Value::is_object)
+                        .unwrap_or(false);
+                    if !function_is_object {
+                        continue;
+                    }
+                    let has_type = call_object
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(|value| !value.is_empty())
+                        .unwrap_or(false);
+                    if !has_type {
+                        call_object.insert("type".to_string(), json!("function"));
+                    }
+                    let has_id = call_object
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(|value| !value.is_empty())
+                        .unwrap_or(false);
+                    if !has_id {
+                        call_object.insert(
+                            "id".to_string(),
+                            json!(format!("call_ollama_{synthetic_id}")),
+                        );
+                        synthetic_id += 1;
+                    }
+                    let call_id = call_object
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let mut tool_name = None;
+                    if let Some(function) = call_object
+                        .get_mut("function")
+                        .and_then(Value::as_object_mut)
+                    {
+                        tool_name = function
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        if let Some(arguments) = function.get_mut("arguments") {
+                            if !arguments.is_string() {
+                                *arguments = Value::String(
+                                    serde_json::to_string(arguments)
+                                        .unwrap_or_else(|_| "{}".to_string()),
+                                );
+                            }
+                        } else {
+                            function
+                                .insert("arguments".to_string(), Value::String("{}".to_string()));
+                        }
+                    }
+                    if let Some(name) = tool_name {
+                        if !call_id.is_empty() {
+                            tool_ids.entry(name).or_default().push(call_id);
+                        }
+                    }
+                }
+            }
+            if object.get("role").and_then(Value::as_str) == Some("tool")
+                && !object.contains_key("tool_call_id")
+            {
+                let tool_name = object
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .or_else(|| object.get("name").and_then(Value::as_str))
+                    .map(str::to_string);
+                let tool_call_id = tool_name
+                    .and_then(|name| {
+                        tool_ids.get_mut(&name).and_then(|ids| {
+                            if ids.is_empty() {
+                                None
+                            } else {
+                                Some(ids.remove(0))
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| "call_ollama_tool_result".to_string());
+                object.insert("tool_call_id".to_string(), json!(tool_call_id));
+            }
+            object.remove("tool_name");
+        }
+        converted.push(message);
+    }
+    Value::Array(converted)
+}
+
+pub fn openai_tool_calls_to_ollama(tool_calls: &Value) -> Result<Value, String> {
+    let Some(calls) = tool_calls.as_array() else {
+        return Err("upstream returned malformed tool calls".to_string());
+    };
+    let mut converted = calls.clone();
+    for call in &mut converted {
+        let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if let Some(arguments) = function.get_mut("arguments") {
+            if let Some(raw) = arguments.as_str() {
+                let parsed: Value = serde_json::from_str(raw)
+                    .map_err(|_| "upstream returned malformed tool arguments".to_string())?;
+                if !parsed.is_object() {
+                    return Err("upstream returned non-object tool arguments".to_string());
+                }
+                *arguments = parsed;
+            }
+        }
+    }
+    Ok(Value::Array(converted))
+}
+
 pub fn ollama_chat_to_openai(payload: &Value, default_model: &str) -> Value {
     let mut out = Map::new();
     out.insert(
@@ -665,10 +820,7 @@ pub fn ollama_chat_to_openai(payload: &Value, default_model: &str) -> Value {
     );
     out.insert(
         "messages".to_string(),
-        payload
-            .get("messages")
-            .cloned()
-            .unwrap_or_else(|| json!([])),
+        ollama_messages_to_openai(payload.get("messages").unwrap_or(&Value::Null)),
     );
     out.insert(
         "stream".to_string(),
@@ -679,6 +831,11 @@ pub fn ollama_chat_to_openai(payload: &Value, default_model: &str) -> Value {
                 .unwrap_or(true),
         ),
     );
+    for key in ["tools", "tool_choice"] {
+        if let Some(value) = payload.get(key) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
     if let Some(options) = payload.get("options") {
         if let Some(temperature) = options.get("temperature") {
             out.insert("temperature".to_string(), temperature.clone());
@@ -690,26 +847,43 @@ pub fn ollama_chat_to_openai(payload: &Value, default_model: &str) -> Value {
     Value::Object(out)
 }
 
-pub fn openai_resp_to_ollama(data: &Value, model: &str) -> Value {
-    let content = data
+pub fn openai_resp_to_ollama(data: &Value, model: &str) -> Result<Value, String> {
+    let upstream_message = data
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|choices| choices.first())
         .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let content = upstream_message
+        .get("content")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let tool_calls = upstream_message
+        .get("tool_calls")
+        .filter(|calls| {
+            calls
+                .as_array()
+                .map(|calls| !calls.is_empty())
+                .unwrap_or(true)
+        })
+        .map(openai_tool_calls_to_ollama)
+        .transpose()?;
+    let mut message = json!({"role": "assistant", "content": content});
+    if let Some(tool_calls) = tool_calls {
+        message["tool_calls"] = tool_calls;
+    }
     let usage = data.get("usage").cloned().unwrap_or_else(|| json!({}));
-    json!({
+    Ok(json!({
         "model": model,
         "created_at": utc_now(),
-        "message": {"role": "assistant", "content": content},
+        "message": message,
         "done": true,
         "done_reason": "stop",
         "total_duration": 0,
         "eval_count": usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
         "prompt_eval_count": usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
-    })
+    }))
 }
 
 async fn handle_get(state: &AppState, path: &str) -> Response {
@@ -823,7 +997,7 @@ async fn openai_non_streaming(state: AppState, mut payload: Value) -> Response {
         Err(error) => return error,
     };
     if !response.status().is_success() {
-        return upstream_error(response).await;
+        return upstream_error(response, state.config.api_key.as_deref()).await;
     }
     match read_limited_response(response, MAX_RESPONSE_BYTES).await {
         Ok(body) => {
@@ -921,10 +1095,15 @@ fn openai_usage_stream_chunk(data: &Value, default_model: &str) -> Value {
     })
 }
 
-fn openai_json_fallback_body(data: &Value, default_model: &str, include_usage: bool) -> String {
+fn openai_json_fallback_body(
+    data: &Value,
+    default_model: &str,
+    include_usage: bool,
+    secret: Option<&str>,
+) -> String {
     let mut chunks = Vec::new();
     if data.get("error").is_some() {
-        chunks.push(redacted_json_value(data));
+        chunks.push(redacted_json_value(data, secret));
     } else {
         chunks.extend(openai_response_to_stream_chunks(data, default_model));
         if include_usage && data.get("usage").is_some() {
@@ -945,9 +1124,18 @@ fn openai_json_fallback_body(data: &Value, default_model: &str, include_usage: b
 struct SsePassThroughFilter {
     buffer: BytesMut,
     saw_error: bool,
+    secret: Option<String>,
 }
 
 impl SsePassThroughFilter {
+    fn with_secret(secret: Option<String>) -> Self {
+        Self {
+            buffer: BytesMut::new(),
+            saw_error: false,
+            secret,
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
@@ -986,7 +1174,7 @@ impl SsePassThroughFilter {
             .is_some();
         if error_event || json_error {
             self.saw_error = true;
-            redact_bytes(raw)
+            redact_bytes_with_secret(raw, self.secret.as_deref())
         } else {
             raw.to_vec()
         }
@@ -1004,7 +1192,7 @@ async fn openai_streaming_passthrough(state: AppState, mut payload: Value) -> Re
         Err(error) => return error,
     };
     if !response.status().is_success() {
-        return upstream_error(response).await;
+        return upstream_error(response, state.config.api_key.as_deref()).await;
     }
     if response_is_json(&response) {
         let body = match read_limited_response(response, MAX_RESPONSE_BYTES).await {
@@ -1022,7 +1210,12 @@ async fn openai_streaming_passthrough(state: AppState, mut payload: Value) -> Re
             .and_then(|options| options.get("include_usage"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let body = openai_json_fallback_body(&data, &state.config.default_model, include_usage);
+        let body = openai_json_fallback_body(
+            &data,
+            &state.config.default_model,
+            include_usage,
+            state.config.api_key.as_deref(),
+        );
         let mut response = (StatusCode::OK, body).into_response();
         response.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -1043,7 +1236,7 @@ async fn openai_streaming_passthrough(state: AppState, mut payload: Value) -> Re
     let stream = async_stream::stream! {
         let mut total = 0usize;
         let mut interrupted = false;
-        let mut filter = SsePassThroughFilter::default();
+        let mut filter = SsePassThroughFilter::with_secret(state.config.api_key.clone());
         let mut upstream = response.bytes_stream();
         while let Some(chunk) = upstream.next().await {
             match chunk {
@@ -1093,14 +1286,14 @@ async fn openai_streaming_passthrough(state: AppState, mut payload: Value) -> Re
     response
 }
 
-fn redacted_json_value(value: &Value) -> Value {
+fn redacted_json_value(value: &Value, secret: Option<&str>) -> Value {
     let raw = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-    let redacted = redact_bytes(&raw);
+    let redacted = redact_bytes_with_secret(&raw, secret);
     serde_json::from_slice(&redacted)
         .unwrap_or_else(|_| json!({"error": "upstream error redacted"}))
 }
 
-fn ollama_error_value(chunk: &Value) -> Value {
+fn ollama_error_value(chunk: &Value, secret: Option<&str>) -> Value {
     let error = chunk.get("error").cloned().unwrap_or(Value::Null);
     let message = if let Some(message) = error.as_str() {
         message.to_string()
@@ -1109,8 +1302,16 @@ fn ollama_error_value(chunk: &Value) -> Value {
     } else {
         serde_json::to_string(&error).unwrap_or_else(|_| "upstream error".to_string())
     };
-    let redacted = redact_bytes(message.as_bytes());
+    let redacted = redact_bytes_with_secret(message.as_bytes(), secret);
     json!({"error": String::from_utf8_lossy(&redacted).into_owned()})
+}
+
+#[derive(Debug, Default)]
+struct StreamedToolCall {
+    id: String,
+    call_type: String,
+    name: String,
+    arguments: String,
 }
 
 #[derive(Debug)]
@@ -1121,6 +1322,9 @@ pub struct SseOllamaTransformer {
     sent_final: bool,
     saw_error: bool,
     usage: Value,
+    tool_calls: std::collections::BTreeMap<(u64, u64), StreamedToolCall>,
+    tool_calls_emitted: bool,
+    secret: Option<String>,
 }
 
 impl SseOllamaTransformer {
@@ -1132,7 +1336,16 @@ impl SseOllamaTransformer {
             sent_final: false,
             saw_error: false,
             usage: json!({}),
+            tool_calls: std::collections::BTreeMap::new(),
+            tool_calls_emitted: false,
+            secret: None,
         }
+    }
+
+    pub fn with_secret(model: impl Into<String>, generate: bool, secret: Option<String>) -> Self {
+        let mut transformer = Self::new(model, generate);
+        transformer.secret = secret;
+        transformer
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Value> {
@@ -1151,6 +1364,7 @@ impl SseOllamaTransformer {
             let event = self.buffer.split().to_vec();
             out.extend(self.handle_event(&event));
         }
+        self.push_tool_call_result(&mut out);
         if !self.sent_final && !self.saw_error {
             out.push(self.final_value());
         }
@@ -1159,6 +1373,99 @@ impl SseOllamaTransformer {
 
     pub fn sent_final(&self) -> bool {
         self.sent_final
+    }
+
+    fn drain_tool_call_event(&mut self) -> Result<Option<Value>, String> {
+        if self.tool_calls_emitted || self.tool_calls.is_empty() || self.generate {
+            return Ok(None);
+        }
+        self.tool_calls_emitted = true;
+        let tool_calls = std::mem::take(&mut self.tool_calls);
+        let mut converted = Vec::new();
+        for ((_, _), call) in tool_calls {
+            let raw_arguments = if call.arguments.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                call.arguments
+            };
+            let arguments: Value = serde_json::from_str(&raw_arguments)
+                .map_err(|_| "upstream returned malformed tool arguments".to_string())?;
+            if !arguments.is_object() {
+                return Err("upstream returned non-object tool arguments".to_string());
+            }
+            let mut converted_call = json!({
+                "function": {
+                    "name": call.name,
+                    "arguments": arguments,
+                }
+            });
+            if !call.id.is_empty() {
+                converted_call["id"] = Value::String(call.id);
+            }
+            converted_call["type"] = Value::String(if call.call_type.is_empty() {
+                "function".to_string()
+            } else {
+                call.call_type
+            });
+            converted.push(converted_call);
+        }
+        Ok(Some(json!({
+            "model": self.model,
+            "created_at": utc_now(),
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": converted,
+            },
+            "done": false,
+        })))
+    }
+
+    fn push_tool_call_result(&mut self, out: &mut Vec<Value>) {
+        match self.drain_tool_call_event() {
+            Ok(Some(value)) => out.push(value),
+            Ok(None) => {}
+            Err(message) => {
+                self.saw_error = true;
+                out.push(json!({"error": message}));
+            }
+        }
+    }
+
+    fn record_streamed_tool_call(&mut self, choice_index: u64, tool_calls: &Value) {
+        let Some(calls) = tool_calls.as_array() else {
+            return;
+        };
+        for (fallback_index, call) in calls.iter().enumerate() {
+            let tool_index = call
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback_index as u64);
+            let entry = self
+                .tool_calls
+                .entry((choice_index, tool_index))
+                .or_default();
+            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                entry.id.push_str(id);
+            }
+            if let Some(call_type) = call.get("type").and_then(Value::as_str) {
+                entry.call_type.push_str(call_type);
+            }
+            if let Some(function) = call.get("function") {
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    entry.name.push_str(name);
+                }
+                if let Some(arguments) = function.get("arguments") {
+                    if let Some(arguments) = arguments.as_str() {
+                        entry.arguments.push_str(arguments);
+                    } else if !arguments.is_null() {
+                        entry.arguments.push_str(
+                            &serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_string()),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn handle_event(&mut self, raw: &[u8]) -> Vec<Value> {
@@ -1174,17 +1481,20 @@ impl SseOllamaTransformer {
         }
         let data = data_parts.join("\n");
         if data == "[DONE]" {
+            self.push_tool_call_result(&mut out);
             if !self.sent_final && !self.saw_error {
                 out.push(self.final_value());
             }
             return out;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(&data) else {
+            self.saw_error = true;
+            out.push(json!({"error": "upstream returned malformed SSE JSON"}));
             return out;
         };
         if chunk.get("error").is_some() {
             self.saw_error = true;
-            out.push(ollama_error_value(&chunk));
+            out.push(ollama_error_value(&chunk, self.secret.as_deref()));
             return out;
         }
         if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
@@ -1198,7 +1508,11 @@ impl SseOllamaTransformer {
             Some(choice) => choice,
             None => return out,
         };
+        let choice_index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
         let delta = choice.get("delta").cloned().unwrap_or_else(|| json!({}));
+        if let Some(tool_calls) = delta.get("tool_calls") {
+            self.record_streamed_tool_call(choice_index, tool_calls);
+        }
         let content = delta.get("content").and_then(Value::as_str).unwrap_or("");
         if !content.is_empty() {
             if self.generate {
@@ -1216,6 +1530,13 @@ impl SseOllamaTransformer {
                     "done": false,
                 }));
             }
+        }
+        if choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            self.push_tool_call_result(&mut out);
         }
         out
     }
@@ -1277,8 +1598,8 @@ fn find_sse_boundary(buffer: &BytesMut) -> Option<(usize, usize)> {
     None
 }
 
-fn ollama_final_from_openai(data: &Value, model: &str, generate: bool) -> Value {
-    let mut final_value = openai_resp_to_ollama(data, model);
+fn ollama_final_from_openai(data: &Value, model: &str, generate: bool) -> Result<Value, String> {
+    let mut final_value = openai_resp_to_ollama(data, model)?;
     if generate {
         let content = final_value
             .get("message")
@@ -1291,7 +1612,7 @@ fn ollama_final_from_openai(data: &Value, model: &str, generate: bool) -> Value 
             object.insert("response".to_string(), Value::String(content));
         }
     }
-    final_value
+    Ok(final_value)
 }
 
 fn ndjson_response(values: Vec<Value>) -> Response {
@@ -1332,7 +1653,7 @@ async fn ollama_non_streaming(
         Err(error) => return error,
     };
     if !response.status().is_success() {
-        return upstream_error(response).await;
+        return upstream_error(response, state.config.api_key.as_deref()).await;
     }
     let body = match read_limited_response(response, MAX_RESPONSE_BYTES).await {
         Ok(body) => body,
@@ -1342,7 +1663,10 @@ async fn ollama_non_streaming(
         Ok(data) => data,
         Err(_) => return error_response("upstream returned invalid JSON", StatusCode::BAD_GATEWAY),
     };
-    let final_value = ollama_final_from_openai(&data, &model, path == "/api/generate");
+    let final_value = match ollama_final_from_openai(&data, &model, path == "/api/generate") {
+        Ok(value) => value,
+        Err(message) => return error_response(message, StatusCode::BAD_GATEWAY),
+    };
     let _ = payload;
     json_response(final_value, StatusCode::OK)
 }
@@ -1362,7 +1686,7 @@ async fn ollama_streaming(
         Err(error) => return error,
     };
     if !response.status().is_success() {
-        return upstream_error(response).await;
+        return upstream_error(response, state.config.api_key.as_deref()).await;
     }
     if response_is_json(&response) {
         let body = match read_limited_response(response, MAX_RESPONSE_BYTES).await {
@@ -1375,7 +1699,10 @@ async fn ollama_streaming(
                 return error_response("upstream returned invalid JSON", StatusCode::BAD_GATEWAY)
             }
         };
-        let mut final_value = ollama_final_from_openai(&data, &model, generate);
+        let mut final_value = match ollama_final_from_openai(&data, &model, generate) {
+            Ok(value) => value,
+            Err(message) => return error_response(message, StatusCode::BAD_GATEWAY),
+        };
         let content = if generate {
             final_value
                 .get("response")
@@ -1390,6 +1717,7 @@ async fn ollama_streaming(
                 .unwrap_or("")
                 .to_string()
         };
+        let full_message = final_value.get("message").cloned();
         if generate {
             final_value["response"] = Value::String(String::new());
         } else if let Some(message) = final_value
@@ -1397,6 +1725,7 @@ async fn ollama_streaming(
             .and_then(Value::as_object_mut)
         {
             message.insert("content".to_string(), Value::String(String::new()));
+            message.remove("tool_calls");
         }
         let first = if generate {
             json!({
@@ -1409,14 +1738,15 @@ async fn ollama_streaming(
             json!({
                 "model": model,
                 "created_at": utc_now(),
-                "message": {"role": "assistant", "content": content},
+                "message": full_message.unwrap_or_else(|| json!({"role": "assistant", "content": content})),
                 "done": false,
             })
         };
         return ndjson_response(vec![first, final_value]);
     }
     let stream = async_stream::stream! {
-        let mut transformer = SseOllamaTransformer::new(model, generate);
+        let mut transformer =
+            SseOllamaTransformer::with_secret(model, generate, state.config.api_key.clone());
         let mut upstream = response.bytes_stream();
         let mut total = 0usize;
         let mut interrupted = false;
@@ -1750,6 +2080,77 @@ mod tests {
     }
 
     #[test]
+    fn ollama_tools_convert_in_both_directions() {
+        let tools = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]);
+        let payload = json!({
+            "messages": [
+                {"role":"assistant","tool_calls":[{"type":"function","function":{"name":"lookup","arguments":{"city":"Paris"}}}]},
+                {"role":"tool","tool_name":"lookup","content":"18C"}
+            ],
+            "tools": tools,
+            "tool_choice": "auto"
+        });
+        let out = ollama_chat_to_openai(&payload, "model-x");
+        assert_eq!(out["tools"], tools);
+        assert_eq!(out["tool_choice"], "auto");
+        let call = &out["messages"][0]["tool_calls"][0];
+        assert_eq!(call["type"], "function");
+        assert!(call["id"].as_str().unwrap().starts_with("call_ollama_"));
+        assert_eq!(call["function"]["arguments"], json!("{\"city\":\"Paris\"}"));
+        assert_eq!(out["messages"][1]["tool_call_id"], call["id"]);
+        assert!(out["messages"][1].get("tool_name").is_none());
+
+        let upstream = json!({"choices":[{"message":{"tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"Paris\"}"}}]}}]});
+        let converted = openai_resp_to_ollama(&upstream, "model-x").unwrap();
+        assert_eq!(
+            converted["message"]["tool_calls"][0]["function"]["arguments"],
+            json!({"city":"Paris"})
+        );
+    }
+
+    #[test]
+    fn malformed_tool_arguments_are_rejected() {
+        for raw in ["not-json", "[]"] {
+            let calls = json!([{"function":{"name":"lookup","arguments":raw}}]);
+            assert!(openai_tool_calls_to_ollama(&calls).is_err());
+        }
+        assert!(openai_tool_calls_to_ollama(&json!({})).is_err());
+    }
+
+    #[test]
+    fn streamed_tool_calls_are_assembled_once() {
+        let mut transformer = SseOllamaTransformer::new("model-x", false);
+        let first = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{\"city\""}}]}}]});
+        let second = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":\"Paris\"}"}}]},"finish_reason":"tool_calls"}]});
+        let input = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+        let events = transformer.push(input.as_bytes());
+        let tool_record = events
+            .iter()
+            .find(|value| value["message"]["tool_calls"].is_array())
+            .expect("tool call record");
+        assert_eq!(
+            tool_record["message"]["tool_calls"][0]["function"]["arguments"],
+            json!({"city":"Paris"})
+        );
+        let final_record = events
+            .iter()
+            .find(|value| value["done"] == true)
+            .expect("final record");
+        assert!(final_record["message"].get("tool_calls").is_none());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|value| value["message"]["tool_calls"].is_array())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn response_conversion_uses_usage() {
         let out = openai_resp_to_ollama(
             &json!({
@@ -1757,7 +2158,8 @@ mod tests {
                 "usage": {"completion_tokens": 2, "prompt_tokens": 3}
             }),
             "model-x",
-        );
+        )
+        .unwrap();
         assert_eq!(out["message"]["content"], "hello");
         assert_eq!(out["eval_count"], 2);
         assert_eq!(out["prompt_eval_count"], 3);
@@ -1905,7 +2307,7 @@ data: [DONE]
             ],
             "usage": {"completion_tokens": 4, "prompt_tokens": 5}
         });
-        let body = openai_json_fallback_body(&data, "model-x", true);
+        let body = openai_json_fallback_body(&data, "model-x", true, None);
         let chunks: Vec<Value> = body
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
@@ -1927,7 +2329,7 @@ data: [DONE]
     #[test]
     fn openai_json_fallback_reports_json_errors() {
         let data = json!({"error": {"message": "Bearer abcdef1234567890 failed"}});
-        let body = openai_json_fallback_body(&data, "model-x", true);
+        let body = openai_json_fallback_body(&data, "model-x", true, None);
         assert!(body.contains("\"error\""));
         assert!(!body.contains("abcdef1234567890"));
         assert!(!body.contains("chat.completion.chunk"));
@@ -1978,6 +2380,26 @@ data: [DONE]
         assert!(!text.contains("abcdef1234567890"));
         assert!(text.contains("[redacted]"));
         assert!(filter.saw_error);
+    }
+
+    #[test]
+    fn configured_keys_are_redacted_from_upstream_errors() {
+        let body = redact_bytes_with_secret(
+            br#"{"error":"upstream rejected sk-testsecret123"}"#,
+            Some("sk-testsecret123"),
+        );
+        assert!(!body.windows(16).any(|window| window == b"sk-testsecret123"));
+        assert!(String::from_utf8_lossy(&body).contains("[redacted]"));
+    }
+
+    #[test]
+    fn explicit_remote_mode_allows_remote_host_but_not_cross_site_browser() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "192.0.2.10:11434".parse().unwrap());
+        assert!(!trusted_local_request(&headers));
+        assert!(trusted_local_request_mode(&headers, true));
+        headers.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(!trusted_local_request_mode(&headers, true));
     }
 
     #[test]

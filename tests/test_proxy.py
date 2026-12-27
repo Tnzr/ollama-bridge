@@ -68,6 +68,11 @@ class TransformTests(unittest.TestCase):
         body = b'{"error":"Authorization: Bearer abcdef1234567890 failed"}'
         self.assertNotIn(b"abcdef1234567890", main._redact_bytes(body))
 
+    def test_raw_configured_credential_is_redacted(self):
+        body = b'{"error":"key raw-secret-value failed"}'
+        redacted = main._redact_bytes(body, "raw-secret-value")
+        self.assertNotIn(b"raw-secret-value", redacted)
+
 
 class FilePermissionTests(unittest.TestCase):
     def test_secure_write_uses_owner_only_permissions(self):
@@ -88,6 +93,8 @@ class FilePermissionTests(unittest.TestCase):
 
 
 class FakeUpstream(BaseHTTPRequestHandler):
+    last_payload = None
+
     def log_message(self, fmt, *args):
         pass
 
@@ -95,11 +102,15 @@ class FakeUpstream(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         payload = json.loads(self.rfile.read(length))
         self.assert_upstream_payload = payload
+        FakeUpstream.last_payload = payload
+        message = {"role": "assistant", "content": "proxied"}
+        if payload.get("tools"):
+            message["tool_calls"] = [{"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
         body = json.dumps({
             "id": "chatcmpl-test",
             "created": 1,
             "model": payload.get("model"),
-            "choices": [{"message": {"role": "assistant", "content": "proxied"}, "finish_reason": "stop"}],
+            "choices": [{"message": message, "finish_reason": "stop"}],
             "usage": {"completion_tokens": 1, "prompt_tokens": 1},
         }).encode()
         self.send_response(200)
@@ -159,6 +170,33 @@ class ProxyIntegrationTests(unittest.TestCase):
         with urllib.request.urlopen(self.url + "/v1/models", timeout=5) as response:
             data = json.loads(response.read())
         self.assertEqual(data["data"][0]["id"], "test-model")
+
+
+    def test_ollama_stream_final_record_does_not_repeat_content(self):
+        status, body = self.post_json("/api/chat", {"messages": [{"role": "user", "content": "hi"}], "stream": True})
+        lines = [json.loads(line) for line in body.decode().splitlines()]
+        self.assertEqual(status, 200)
+        self.assertEqual(lines[0]["message"]["content"], "proxied")
+        self.assertEqual(lines[-1]["message"]["content"], "")
+        self.assertTrue(lines[-1]["done"])
+
+    def test_ollama_tools_are_forwarded_and_returned(self):
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        status, body = self.post_json("/api/chat", {"messages": [], "tools": tools, "stream": False})
+        data = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(FakeUpstream.last_payload["tools"], tools)
+        self.assertEqual(data["message"]["tool_calls"][0]["function"]["name"], "lookup")
+
+    def test_explicit_remote_mode_allows_remote_host_header(self):
+        old = main.CFG.allow_remote
+        main.CFG.allow_remote = True
+        try:
+            req = urllib.request.Request(self.url + "/v1/models", headers={"Host": "workspace.example"})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            main.CFG.allow_remote = old
 
     def test_cross_site_browser_request_is_rejected(self):
         body = json.dumps({"messages": []}).encode()

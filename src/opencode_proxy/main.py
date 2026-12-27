@@ -5,6 +5,7 @@ Zero runtime dependencies: Python 3.8+ standard library only.
 """
 
 import argparse
+import copy
 import errno
 import http.client
 import ipaddress
@@ -375,10 +376,62 @@ def openai_models():
     }
 
 
+def ollama_messages_to_openai(messages):
+    converted = []
+    tool_ids = {}
+    synthetic_id = 0
+    for raw_message in messages if isinstance(messages, list) else []:
+        if not isinstance(raw_message, dict):
+            continue
+        message = copy.deepcopy(raw_message)
+        calls = message.get("tool_calls")
+        if isinstance(calls, list):
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    continue
+                if not call.get("id"):
+                    call["id"] = f"call_ollama_{synthetic_id}"
+                    synthetic_id += 1
+                arguments = function.get("arguments")
+                if not isinstance(arguments, str):
+                    function["arguments"] = json.dumps(arguments if arguments is not None else {}, separators=(",", ":"))
+                name = function.get("name")
+                if name:
+                    tool_ids.setdefault(name, []).append(call["id"])
+        if message.get("role") == "tool" and not message.get("tool_call_id"):
+            tool_name = message.get("tool_name") or message.get("name")
+            ids = tool_ids.get(tool_name) or []
+            message["tool_call_id"] = ids.pop(0) if ids else "call_ollama_tool_result"
+        message.pop("tool_name", None)
+        converted.append(message)
+    return converted
+
+
+def openai_tool_calls_to_ollama(tool_calls):
+    converted = copy.deepcopy(tool_calls)
+    for call in converted:
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function")
+        if not isinstance(function, dict):
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except json.JSONDecodeError:
+                parsed = {}
+            function["arguments"] = parsed if isinstance(parsed, dict) else {}
+    return converted
+
+
 def ollama_chat_to_openai(payload):
     out = {
         "model": payload.get("model") or CFG.default_model,
-        "messages": payload.get("messages", []),
+        "messages": ollama_messages_to_openai(payload.get("messages", [])),
         "stream": bool(payload.get("stream", True)),
     }
     for key in ("tools", "tool_choice"):
@@ -399,7 +452,7 @@ def openai_resp_to_ollama(data, model):
         upstream_message = data["choices"][0]["message"]
         content = upstream_message.get("content") or ""
         if upstream_message.get("tool_calls"):
-            tool_calls = upstream_message["tool_calls"]
+            tool_calls = openai_tool_calls_to_ollama(upstream_message["tool_calls"])
     except Exception:
         pass
     usage = data.get("usage") or {}

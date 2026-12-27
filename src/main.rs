@@ -210,6 +210,15 @@ async fn start(args: RunArgs) -> anyhow::Result<i32> {
         .stdout(log)
         .stderr(stderr)
         .current_dir("/");
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            nix::unistd::setsid()
+                .map(|_| ())
+                .map_err(|errno| std::io::Error::new(std::io::ErrorKind::Other, errno))
+        });
+    }
     let child = command.spawn()?;
     secure_write(&paths.pidfile, &child.id().to_string(), 0o600)?;
     println!(

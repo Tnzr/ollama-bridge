@@ -680,6 +680,7 @@ class Handler(BaseHTTPRequestHandler):
             chunk = {"model": model, "created_at": now, "message": dict(final["message"]), "done": False}
             final_message = dict(final["message"])
             final_message["content"] = ""
+            final_message.pop("tool_calls", None)
             final["message"] = final_message
         self.wfile.write((json.dumps(chunk, separators=(",", ":")) + "\n").encode())
         self.wfile.write((json.dumps(final, separators=(",", ":")) + "\n").encode())

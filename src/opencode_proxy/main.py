@@ -5,6 +5,9 @@ Zero runtime dependencies: Python 3.8+ standard library only.
 """
 
 import argparse
+import copy
+import errno
+import http.client
 import ipaddress
 import json
 import os
@@ -16,6 +19,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -26,6 +30,8 @@ VERSION = "1.2.0"
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_ERROR_BYTES = 4 * 1024
+REQUEST_TIMEOUT_SECONDS = 30
+MAX_WORKERS = 64
 TOKEN_RE = re.compile(rb"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 
 UPSTREAMS = {
@@ -94,6 +100,7 @@ class Config:
     default_model = UPSTREAMS["opencode"]["default_model"]
     timeout = 300
     allow_insecure_http = False
+    allow_remote = False
 
 
 CFG = Config()
@@ -107,8 +114,11 @@ def _warn(message):
     print(f"[proxy] warning: {message}", file=sys.stderr)
 
 
-def _redact_bytes(body):
-    return TOKEN_RE.sub(rb"\1[redacted]", body)
+def _redact_bytes(body, secret=None):
+    body = TOKEN_RE.sub(rb"\1[redacted]", body)
+    if secret:
+        body = body.replace(secret.encode(), b"[redacted]")
+    return body
 
 
 def secure_mkdir(path, mode=0o700):
@@ -183,6 +193,21 @@ def _addresses_for_host(hostname):
     return addrs
 
 
+def validate_destination_addresses(hostname):
+    addrs = _addresses_for_host(hostname)
+    dangerous = [
+        str(addr)
+        for addr in addrs
+        if addr.is_unspecified or addr.is_multicast or addr.is_link_local or addr.is_reserved
+    ]
+    if dangerous:
+        raise ConfigError(
+            "upstream host resolves to a link-local, multicast, reserved, or unspecified address: "
+            + ", ".join(sorted(set(dangerous)))
+        )
+    return addrs
+
+
 def validate_upstream_url(url, allow_insecure_http=False):
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
@@ -198,19 +223,8 @@ def validate_upstream_url(url, allow_insecure_http=False):
     except ValueError as e:
         raise ConfigError(f"upstream URL has an invalid port: {e}")
 
-    addrs = _addresses_for_host(parsed.hostname)
-    dangerous = []
-    non_public = []
-    for addr in addrs:
-        if addr.is_unspecified or addr.is_multicast or addr.is_link_local or addr.is_reserved:
-            dangerous.append(str(addr))
-        elif not addr.is_global:
-            non_public.append(str(addr))
-    if dangerous:
-        raise ConfigError(
-            "upstream URL resolves to a link-local, multicast, reserved, or unspecified address: "
-            + ", ".join(sorted(set(dangerous)))
-        )
+    addrs = validate_destination_addresses(parsed.hostname)
+    non_public = [str(addr) for addr in addrs if not addr.is_global]
     only_non_public = bool(non_public) and len(non_public) == len(addrs)
     if parsed.scheme == "http" and not allow_insecure_http and not only_non_public:
         raise ConfigError("plain HTTP is only allowed for loopback/private upstreams or with --allow-insecure-http")
@@ -238,7 +252,62 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-OPENER = urllib.request.build_opener(NoRedirectHandler())
+def _connect_to_validated_address(connection, require_non_public=False):
+    addrs = []
+    seen = set()
+    resolved = validate_destination_addresses(connection.host)
+    if require_non_public and any(addr.is_global for addr in resolved):
+        raise ConfigError("plain HTTP upstream DNS now resolves to a public address")
+    for addr in resolved:
+        key = str(addr)
+        if key not in seen:
+            seen.add(key)
+            addrs.append(addr)
+    last_error = None
+    for addr in addrs:
+        try:
+            connection.sock = connection._create_connection(
+                (str(addr), connection.port), connection.timeout, connection.source_address
+            )
+            break
+        except OSError as e:
+            last_error = e
+    else:
+        if last_error is not None:
+            raise last_error
+        raise ConfigError(f"upstream host {connection.host!r} has no usable IP addresses")
+    try:
+        connection.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError as e:
+        if e.errno != errno.ENOPROTOOPT:
+            raise
+    if connection._tunnel_host:
+        connection._tunnel()
+
+
+class ValidatedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        _connect_to_validated_address(self, require_non_public=not CFG.allow_insecure_http)
+
+
+class ValidatedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        _connect_to_validated_address(self)
+        server_hostname = self._tunnel_host or self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class ValidatedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(ValidatedHTTPConnection, req)
+
+
+class ValidatedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(ValidatedHTTPSConnection, req)
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler(), ValidatedHTTPHandler(), ValidatedHTTPSHandler())
 
 
 def read_limited(stream, limit):
@@ -265,7 +334,7 @@ def upstream_request(path, payload, method="POST"):
             body = read_limited(e, MAX_ERROR_BYTES)
         except Exception:
             body = b'{"error":"upstream returned an unreadable error"}'
-        return e.code, _redact_bytes(body)
+        return e.code, _redact_bytes(body, CFG.api_key)
     except Exception as e:
         return 502, json.dumps({"error": f"upstream request failed: {e.__class__.__name__}"}).encode()
 
@@ -307,12 +376,73 @@ def openai_models():
     }
 
 
+def ollama_messages_to_openai(messages):
+    converted = []
+    tool_ids = {}
+    synthetic_id = 0
+    for raw_message in messages if isinstance(messages, list) else []:
+        if not isinstance(raw_message, dict):
+            continue
+        message = copy.deepcopy(raw_message)
+        calls = message.get("tool_calls")
+        if isinstance(calls, list):
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    continue
+                if not call.get("type"):
+                    call["type"] = "function"
+                if not call.get("id"):
+                    call["id"] = f"call_ollama_{synthetic_id}"
+                    synthetic_id += 1
+                arguments = function.get("arguments")
+                if not isinstance(arguments, str):
+                    function["arguments"] = json.dumps(arguments if arguments is not None else {}, separators=(",", ":"))
+                name = function.get("name")
+                if name:
+                    tool_ids.setdefault(name, []).append(call["id"])
+        if message.get("role") == "tool" and not message.get("tool_call_id"):
+            tool_name = message.get("tool_name") or message.get("name")
+            ids = tool_ids.get(tool_name) or []
+            message["tool_call_id"] = ids.pop(0) if ids else "call_ollama_tool_result"
+        message.pop("tool_name", None)
+        converted.append(message)
+    return converted
+
+
+def openai_tool_calls_to_ollama(tool_calls):
+    if not isinstance(tool_calls, list):
+        raise ValueError("upstream returned malformed tool calls")
+    converted = copy.deepcopy(tool_calls)
+    for call in converted:
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function")
+        if not isinstance(function, dict):
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except json.JSONDecodeError:
+                raise ValueError("upstream returned malformed tool arguments")
+            if not isinstance(parsed, dict):
+                raise ValueError("upstream returned non-object tool arguments")
+            function["arguments"] = parsed
+    return converted
+
+
 def ollama_chat_to_openai(payload):
     out = {
         "model": payload.get("model") or CFG.default_model,
-        "messages": payload.get("messages", []),
+        "messages": ollama_messages_to_openai(payload.get("messages", [])),
         "stream": bool(payload.get("stream", True)),
     }
+    for key in ("tools", "tool_choice"):
+        if key in payload:
+            out[key] = payload[key]
     opts = payload.get("options") or {}
     if "temperature" in opts:
         out["temperature"] = opts["temperature"]
@@ -323,15 +453,23 @@ def ollama_chat_to_openai(payload):
 
 def openai_resp_to_ollama(data, model):
     content = ""
+    tool_calls = None
     try:
-        content = data["choices"][0]["message"].get("content") or ""
+        upstream_message = data["choices"][0]["message"]
     except Exception:
-        pass
+        upstream_message = {}
+    if isinstance(upstream_message, dict):
+        content = upstream_message.get("content") or ""
+        if upstream_message.get("tool_calls"):
+            tool_calls = openai_tool_calls_to_ollama(upstream_message["tool_calls"])
     usage = data.get("usage") or {}
+    message = {"role": "assistant", "content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
     return {
         "model": model,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "message": {"role": "assistant", "content": content},
+        "message": message,
         "done": True,
         "done_reason": "stop",
         "total_duration": 0,
@@ -340,9 +478,33 @@ def openai_resp_to_ollama(data, model):
     }
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, handler_class, max_workers=MAX_WORKERS):
+        self._worker_slots = threading.BoundedSemaphore(max_workers)
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        self._worker_slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_slots.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"opencode-proxy/{VERSION}"
     protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
 
     def log_message(self, fmt, *args):
         clean_args = tuple(str(a).split("?")[0] if isinstance(a, str) else a for a in args)
@@ -380,7 +542,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def _passthrough_error(self, status, body):
-        body = _redact_bytes(body[:MAX_ERROR_BYTES])
+        body = _redact_bytes(body[:MAX_ERROR_BYTES], CFG.api_key)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -396,7 +558,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _trusted_local_request(self):
         host = self.headers.get("Host")
-        if host and not is_loopback_host(self._host_without_port(host)):
+        if host and not CFG.allow_remote and not is_loopback_host(self._host_without_port(host)):
             return False
         origin = self.headers.get("Origin")
         if origin:
@@ -506,7 +668,10 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(body)
         except json.JSONDecodeError:
             return self._send_json({"error": "upstream returned invalid JSON"}, 502)
-        final = openai_resp_to_ollama(data, model)
+        try:
+            final = openai_resp_to_ollama(data, model)
+        except ValueError as e:
+            return self._send_json({"error": str(e)}, 502)
         if path == "/api/generate":
             content = final.pop("message")["content"]
             final["response"] = content
@@ -520,8 +685,13 @@ class Handler(BaseHTTPRequestHandler):
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if path == "/api/generate":
             chunk = {"model": model, "created_at": now, "response": final["response"], "done": False}
+            final["response"] = ""
         else:
-            chunk = {"model": model, "created_at": now, "message": final["message"], "done": False}
+            chunk = {"model": model, "created_at": now, "message": dict(final["message"]), "done": False}
+            final_message = dict(final["message"])
+            final_message["content"] = ""
+            final_message.pop("tool_calls", None)
+            final["message"] = final_message
         self.wfile.write((json.dumps(chunk, separators=(",", ":")) + "\n").encode())
         self.wfile.write((json.dumps(final, separators=(",", ":")) + "\n").encode())
 
@@ -569,6 +739,7 @@ def serve(argv=None):
     args = parser.parse_args(argv)
     try:
         validate_listen_host(args.host, args.allow_remote)
+        CFG.allow_remote = args.allow_remote
         configure(args)
     except ConfigError as e:
         print(f"[proxy] error: {e}", file=sys.stderr)
@@ -578,7 +749,7 @@ def serve(argv=None):
         print(f"[proxy] WARNING: no credentials found for upstream '{CFG.upstream}'.", file=sys.stderr)
         print(f"[proxy] Set {CFG.key_env} or store a key in ~/.local/share/opencode/auth.json.", file=sys.stderr)
 
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server = BoundedThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[proxy] listening on http://{args.host}:{args.port} -> {CFG.base} (upstream: {CFG.upstream}, model: {CFG.default_model})")
     print(f"[proxy] auth: {'key loaded' if CFG.api_key else 'NO KEY'}")
     try:
@@ -614,20 +785,51 @@ def _read_pid():
         return None
 
 
+def _check_listen_available(host, port):
+    probe = None
+    try:
+        probe = socket.create_server((host, port))
+    except OSError as e:
+        print(f"[proxy] error: cannot listen on {host}:{port}: {e}", file=sys.stderr)
+        return False
+    finally:
+        if probe is not None:
+            probe.close()
+    return True
+
+
 def cmd_start(argv):
     pid = _read_pid()
     if pid and _pid_running(pid):
         print(f"opencode-proxy already running (pid {pid})")
         return 0
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        validate_listen_host(args.host, args.allow_remote)
+        configure(args)
+    except ConfigError as e:
+        print(f"[proxy] error: {e}", file=sys.stderr)
+        return 2
+    if not _check_listen_available(args.host, args.port):
+        return 1
     log = secure_append_file(LOGFILE)
     proc = subprocess.Popen(
-        [sys.executable, "-I", "-m", "opencode_proxy.main", "run"] + argv,
+        [sys.executable, "-m", "opencode_proxy.main", "run"] + argv,
         stdout=log,
         stderr=log,
         stdin=subprocess.DEVNULL,
         start_new_session=True,
         cwd="/",
     )
+    time.sleep(0.2)
+    if proc.poll() is not None:
+        try:
+            os.remove(PIDFILE)
+        except OSError:
+            pass
+        print(f"opencode-proxy exited during startup; check log: {LOGFILE}", file=sys.stderr)
+        return 1
     secure_write(PIDFILE, str(proc.pid))
     print(f"opencode-proxy started (pid {proc.pid}), log: {LOGFILE}")
     print("listening on http://127.0.0.1:11434 - point ProtoFlow there")

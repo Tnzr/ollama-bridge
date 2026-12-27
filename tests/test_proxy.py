@@ -68,6 +68,11 @@ class TransformTests(unittest.TestCase):
         body = b'{"error":"Authorization: Bearer abcdef1234567890 failed"}'
         self.assertNotIn(b"abcdef1234567890", main._redact_bytes(body))
 
+    def test_raw_configured_credential_is_redacted(self):
+        body = b'{"error":"key raw-secret-value failed"}'
+        redacted = main._redact_bytes(body, "raw-secret-value")
+        self.assertNotIn(b"raw-secret-value", redacted)
+
 
 class FilePermissionTests(unittest.TestCase):
     def test_secure_write_uses_owner_only_permissions(self):
@@ -88,6 +93,8 @@ class FilePermissionTests(unittest.TestCase):
 
 
 class FakeUpstream(BaseHTTPRequestHandler):
+    last_payload = None
+
     def log_message(self, fmt, *args):
         pass
 
@@ -95,11 +102,15 @@ class FakeUpstream(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         payload = json.loads(self.rfile.read(length))
         self.assert_upstream_payload = payload
+        FakeUpstream.last_payload = payload
+        message = {"role": "assistant", "content": "proxied"}
+        if payload.get("tools"):
+            message["tool_calls"] = [{"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
         body = json.dumps({
             "id": "chatcmpl-test",
             "created": 1,
             "model": payload.get("model"),
-            "choices": [{"message": {"role": "assistant", "content": "proxied"}, "finish_reason": "stop"}],
+            "choices": [{"message": message, "finish_reason": "stop"}],
             "usage": {"completion_tokens": 1, "prompt_tokens": 1},
         }).encode()
         self.send_response(200)
@@ -159,6 +170,67 @@ class ProxyIntegrationTests(unittest.TestCase):
         with urllib.request.urlopen(self.url + "/v1/models", timeout=5) as response:
             data = json.loads(response.read())
         self.assertEqual(data["data"][0]["id"], "test-model")
+
+
+    def test_ollama_stream_final_record_does_not_repeat_content(self):
+        status, body = self.post_json("/api/chat", {"messages": [{"role": "user", "content": "hi"}], "stream": True})
+        lines = [json.loads(line) for line in body.decode().splitlines()]
+        self.assertEqual(status, 200)
+        self.assertEqual(lines[0]["message"]["content"], "proxied")
+        self.assertEqual(lines[-1]["message"]["content"], "")
+        self.assertTrue(lines[-1]["done"])
+
+    def test_ollama_tools_are_forwarded_and_returned(self):
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        status, body = self.post_json("/api/chat", {"messages": [], "tools": tools, "stream": False})
+        data = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(FakeUpstream.last_payload["tools"], tools)
+        self.assertEqual(data["message"]["tool_calls"][0]["function"]["name"], "lookup")
+        self.assertEqual(data["message"]["tool_calls"][0]["function"]["arguments"], {})
+
+    def test_ollama_tool_followup_gain_openai_ids_and_string_arguments(self):
+        payload = {
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": "lookup", "arguments": {"city": "Paris"}}}]},
+                {"role": "tool", "tool_name": "lookup", "content": "18C"},
+            ]
+        }
+        out = main.ollama_chat_to_openai(payload)
+        call = out["messages"][0]["tool_calls"][0]
+        self.assertEqual(call["function"]["arguments"], '{"city":"Paris"}')
+        self.assertTrue(call["id"])
+        self.assertEqual(call["type"], "function")
+        self.assertEqual(out["messages"][1]["tool_call_id"], call["id"])
+        self.assertNotIn("tool_name", out["messages"][1])
+
+    def test_malformed_tool_arguments_are_rejected(self):
+        calls = [{"type": "function", "function": {"name": "lookup", "arguments": "not-json"}}]
+        with self.assertRaises(ValueError):
+            main.openai_tool_calls_to_ollama(calls)
+        calls[0]["function"]["arguments"] = '["not-an-object"]'
+        with self.assertRaises(ValueError):
+            main.openai_tool_calls_to_ollama(calls)
+        with self.assertRaises(ValueError):
+            main.openai_tool_calls_to_ollama(1)
+
+    def test_streamed_tool_call_is_not_repeated_in_final_record(self):
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        status, body = self.post_json("/api/chat", {"messages": [], "tools": tools, "stream": True})
+        lines = [json.loads(line) for line in body.decode().splitlines()]
+        self.assertEqual(status, 200)
+        self.assertIn("tool_calls", lines[0]["message"])
+        self.assertNotIn("tool_calls", lines[-1]["message"])
+
+    def test_explicit_remote_mode_allows_remote_host_header(self):
+        old = main.CFG.allow_remote
+        main.CFG.allow_remote = True
+        try:
+            req = urllib.request.Request(self.url + "/v1/models", headers={"Host": "workspace.example"})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            main.CFG.allow_remote = old
 
     def test_cross_site_browser_request_is_rejected(self):
         body = json.dumps({"messages": []}).encode()

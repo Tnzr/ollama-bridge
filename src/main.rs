@@ -170,7 +170,9 @@ fn pid_running(pid: i32) -> bool {
     fs::read(format!("/proc/{pid}/cmdline"))
         .map(|cmdline| {
             let text = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-            text.contains("opencode-proxy") || text.contains("ollama-bridge")
+            text.contains("opencode-proxy")
+                || text.contains("ollama-bridge")
+                || text.contains("opencode_proxy.main")
         })
         .unwrap_or(false)
 }

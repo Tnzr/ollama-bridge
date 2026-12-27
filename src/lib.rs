@@ -185,7 +185,7 @@ fn replace_bytes(body: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
 fn redact_bytes_with_secret(body: &[u8], secret: Option<&str>) -> Vec<u8> {
     let redacted = redact_bytes(body);
     match secret {
-        Some(secret) if secret.len() >= 8 => {
+        Some(secret) if !secret.is_empty() => {
             replace_bytes(&redacted, secret.as_bytes(), b"[redacted]")
         }
         _ => redacted,
@@ -764,17 +764,23 @@ pub fn ollama_messages_to_openai(messages: &Value) -> Value {
                     .and_then(Value::as_str)
                     .or_else(|| object.get("name").and_then(Value::as_str))
                     .map(str::to_string);
-                let tool_call_id = tool_name
-                    .and_then(|name| {
-                        tool_ids.get_mut(&name).and_then(|ids| {
-                            if ids.is_empty() {
-                                None
-                            } else {
-                                Some(ids.remove(0))
-                            }
-                        })
+                let tool_call_id = if let Some(name) = tool_name {
+                    tool_ids.get_mut(&name).and_then(|ids| {
+                        if ids.is_empty() {
+                            None
+                        } else {
+                            Some(ids.remove(0))
+                        }
                     })
-                    .unwrap_or_else(|| "call_ollama_tool_result".to_string());
+                } else if tool_ids.values().map(Vec::len).sum::<usize>() == 1 {
+                    tool_ids
+                        .values_mut()
+                        .find(|ids| !ids.is_empty())
+                        .map(|ids| ids.remove(0))
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| "call_ollama_tool_result".to_string());
                 object.insert("tool_call_id".to_string(), json!(tool_call_id));
             }
             object.remove("tool_name");
@@ -862,10 +868,11 @@ pub fn openai_resp_to_ollama(data: &Value, model: &str) -> Result<Value, String>
     let tool_calls = upstream_message
         .get("tool_calls")
         .filter(|calls| {
-            calls
-                .as_array()
-                .map(|calls| !calls.is_empty())
-                .unwrap_or(true)
+            !calls.is_null()
+                && calls
+                    .as_array()
+                    .map(|calls| !calls.is_empty())
+                    .unwrap_or(true)
         })
         .map(openai_tool_calls_to_ollama)
         .transpose()?;
@@ -2109,6 +2116,16 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_single_tool_result_uses_pending_call_id() {
+        let out = ollama_messages_to_openai(&json!([
+            {"role":"assistant","tool_calls":[{"function":{"name":"lookup","arguments":{"city":"Paris"}}}]},
+            {"role":"tool","content":"18C"}
+        ]));
+        let call_id = out[0]["tool_calls"][0]["id"].clone();
+        assert_eq!(out[1]["tool_call_id"], call_id);
+    }
+
+    #[test]
     fn malformed_tool_arguments_are_rejected() {
         for raw in ["not-json", "[]"] {
             let calls = json!([{"function":{"name":"lookup","arguments":raw}}]);
@@ -2390,6 +2407,24 @@ data: [DONE]
         );
         assert!(!body.windows(16).any(|window| window == b"sk-testsecret123"));
         assert!(String::from_utf8_lossy(&body).contains("[redacted]"));
+
+        let short =
+            redact_bytes_with_secret(br#"{"error":"upstream rejected abc123"}"#, Some("abc123"));
+        assert!(!short.windows(6).any(|window| window == b"abc123"));
+        assert!(String::from_utf8_lossy(&short).contains("[redacted]"));
+    }
+
+    #[test]
+    fn openai_response_with_null_tool_calls_returns_text() {
+        let data = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "plain answer", "tool_calls": null},
+                "finish_reason": "stop"
+            }]
+        });
+        let converted = openai_resp_to_ollama(&data, "model-x").unwrap();
+        assert_eq!(converted["message"]["content"], "plain answer");
+        assert!(converted["message"].get("tool_calls").is_none());
     }
 
     #[test]

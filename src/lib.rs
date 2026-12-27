@@ -851,24 +851,76 @@ fn response_is_json(response: &reqwest::Response) -> bool {
         .unwrap_or(false)
 }
 
-fn openai_response_to_stream_chunk(data: &Value, default_model: &str) -> Value {
-    let choice = data
-        .get("choices")
+fn openai_response_to_stream_chunks(data: &Value, default_model: &str) -> Vec<Value> {
+    data.get("choices")
         .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+        .map(|choices| {
+            choices
+                .iter()
+                .enumerate()
+                .map(|(position, choice)| {
+                    let mut delta = choice
+                        .get("message")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"role": "assistant", "content": ""}));
+                    if let Some(tool_calls) = delta
+                        .get_mut("tool_calls")
+                        .and_then(Value::as_array_mut)
+                    {
+                        for (tool_index, tool_call) in tool_calls.iter_mut().enumerate() {
+                            if let Some(object) = tool_call.as_object_mut() {
+                                object
+                                    .entry("index".to_string())
+                                    .or_insert_with(|| json!(tool_index));
+                            }
+                        }
+                    }
+                    json!({
+                        "id": data.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-proxy")),
+                        "object": "chat.completion.chunk",
+                        "created": data.get("created").cloned().unwrap_or_else(|| json!(0)),
+                        "model": data.get("model").cloned().unwrap_or_else(|| json!(default_model)),
+                        "choices": [{
+                            "index": choice.get("index").and_then(Value::as_u64).unwrap_or(position as u64),
+                            "delta": delta,
+                            "finish_reason": choice.get("finish_reason").cloned().unwrap_or_else(|| json!("stop")),
+                        }],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn openai_usage_stream_chunk(data: &Value, default_model: &str) -> Value {
     json!({
         "id": data.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-proxy")),
         "object": "chat.completion.chunk",
         "created": data.get("created").cloned().unwrap_or_else(|| json!(0)),
         "model": data.get("model").cloned().unwrap_or_else(|| json!(default_model)),
-        "choices": [{
-            "index": 0,
-            "delta": choice.get("message").cloned().unwrap_or_else(|| json!({"role": "assistant", "content": ""})),
-            "finish_reason": choice.get("finish_reason").cloned().unwrap_or_else(|| json!("stop")),
-        }],
+        "choices": [],
+        "usage": data.get("usage").cloned().unwrap_or(Value::Null),
     })
+}
+
+fn openai_json_fallback_body(data: &Value, default_model: &str, include_usage: bool) -> String {
+    let mut chunks = Vec::new();
+    if data.get("error").is_some() {
+        chunks.push(redacted_json_value(data));
+    } else {
+        chunks.extend(openai_response_to_stream_chunks(data, default_model));
+        if include_usage && data.get("usage").is_some() {
+            chunks.push(openai_usage_stream_chunk(data, default_model));
+        }
+    }
+    let mut body = String::new();
+    for chunk in chunks {
+        body.push_str("data: ");
+        body.push_str(&serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string()));
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
 }
 
 #[derive(Debug, Default)]
@@ -947,11 +999,12 @@ async fn openai_streaming_passthrough(state: AppState, mut payload: Value) -> Re
                 return error_response("upstream returned invalid JSON", StatusCode::BAD_GATEWAY)
             }
         };
-        let chunk = openai_response_to_stream_chunk(&data, &state.config.default_model);
-        let body = format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string())
-        );
+        let include_usage = payload
+            .get("stream_options")
+            .and_then(|options| options.get("include_usage"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let body = openai_json_fallback_body(&data, &state.config.default_model, include_usage);
         let mut response = (StatusCode::OK, body).into_response();
         response.headers_mut().insert(
             header::CONTENT_TYPE,

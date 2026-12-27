@@ -858,7 +858,7 @@ fn openai_response_to_stream_chunks(data: &Value, default_model: &str) -> Vec<Va
             choices
                 .iter()
                 .enumerate()
-                .map(|(position, choice)| {
+                .flat_map(|(position, choice)| {
                     let mut delta = choice
                         .get("message")
                         .cloned()
@@ -875,17 +875,29 @@ fn openai_response_to_stream_chunks(data: &Value, default_model: &str) -> Vec<Va
                             }
                         }
                     }
-                    json!({
+                    let index = choice
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(position as u64);
+                    let base = json!({
                         "id": data.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-proxy")),
                         "object": "chat.completion.chunk",
                         "created": data.get("created").cloned().unwrap_or_else(|| json!(0)),
                         "model": data.get("model").cloned().unwrap_or_else(|| json!(default_model)),
-                        "choices": [{
-                            "index": choice.get("index").and_then(Value::as_u64).unwrap_or(position as u64),
-                            "delta": delta,
-                            "finish_reason": choice.get("finish_reason").cloned().unwrap_or_else(|| json!("stop")),
-                        }],
-                    })
+                    });
+                    let mut content_chunk = base.clone();
+                    content_chunk["choices"] = json!([{
+                        "index": index,
+                        "delta": delta,
+                        "finish_reason": Value::Null,
+                    }]);
+                    let mut finish_chunk = base;
+                    finish_chunk["choices"] = json!([{
+                        "index": index,
+                        "delta": {},
+                        "finish_reason": choice.get("finish_reason").cloned().unwrap_or_else(|| json!("stop")),
+                    }]);
+                    vec![content_chunk, finish_chunk]
                 })
                 .collect()
         })
@@ -1892,15 +1904,15 @@ data: [DONE]
             .filter(|line| *line != "[DONE]")
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.len(), 5);
         assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "first");
-        assert_eq!(chunks[1]["choices"][0]["index"], 1);
+        assert_eq!(chunks[2]["choices"][0]["index"], 1);
         assert_eq!(
-            chunks[1]["choices"][0]["delta"]["tool_calls"][0]["index"],
+            chunks[2]["choices"][0]["delta"]["tool_calls"][0]["index"],
             0
         );
-        assert_eq!(chunks[2]["choices"], json!([]));
-        assert_eq!(chunks[2]["usage"]["completion_tokens"], 4);
+        assert_eq!(chunks[4]["choices"], json!([]));
+        assert_eq!(chunks[4]["usage"]["completion_tokens"], 4);
         assert!(body.ends_with("data: [DONE]\n\n"));
     }
 

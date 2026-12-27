@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     fs,
+    io::Read,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
@@ -206,16 +207,16 @@ pub fn auth_path() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn mode_is_private(path: &std::path::Path) -> bool {
+fn opened_file_is_private(file: &fs::File) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
+    file.metadata()
         .map(|metadata| metadata.permissions().mode() & 0o077 == 0)
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 #[cfg(not(unix))]
-fn mode_is_private(_path: &std::path::Path) -> bool {
-    true
+fn opened_file_is_private(_file: &fs::File) -> bool {
+    false
 }
 
 pub fn load_api_key(env_var: &str, auth_keys: &[&str]) -> Option<String> {
@@ -226,14 +227,16 @@ pub fn load_api_key(env_var: &str, auth_keys: &[&str]) -> Option<String> {
         }
     }
     let path = auth_path();
-    let raw = fs::read_to_string(&path).ok()?;
-    if !mode_is_private(&path) {
+    let mut file = fs::File::open(&path).ok()?;
+    if !opened_file_is_private(&file) {
         eprintln!(
-            "[proxy] warning: {} is readable by other users; refusing to load credentials until it is chmod 600",
+            "[proxy] warning: {} is not verifiably owner-only; refusing to load credentials until it is chmod 600",
             path.display()
         );
         return None;
     }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).ok()?;
     let data: Value = serde_json::from_str(&raw).ok()?;
     for entry_key in auth_keys {
         if let Some(entry) = data.get(*entry_key) {

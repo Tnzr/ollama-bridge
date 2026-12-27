@@ -765,9 +765,16 @@ fn parse_json_body(bytes: Bytes) -> Result<Value, Response> {
 }
 
 fn strip_client_only_fields(payload: &mut Value) {
+    let stream_enabled = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if let Some(object) = payload.as_object_mut() {
-        for key in ["stream_options", "keep_alive", "options"] {
+        for key in ["keep_alive", "options"] {
             object.remove(key);
+        }
+        if !stream_enabled {
+            object.remove("stream_options");
         }
     }
 }

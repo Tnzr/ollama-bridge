@@ -61,9 +61,21 @@ async fn upstream_chat(State(state): State<UpstreamState>, Json(payload): Json<V
             if let Some(release) = release {
                 let _ = release.await;
             }
-            yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from_static(
-                b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":2,\"prompt_tokens\":3}}\n\ndata: [DONE]\n\n",
-            ));
+            let include_usage = payload
+                .get("stream_options")
+                .and_then(|options| options.get("include_usage"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let second = if payload.get("model").and_then(Value::as_str) == Some("usage-test") && !include_usage {
+                bytes::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+            } else {
+                bytes::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":2,\"prompt_tokens\":3}}\n\ndata: [DONE]\n\n",
+                )
+            };
+            yield Ok::<bytes::Bytes, std::io::Error>(second);
         };
         let mut response = Response::new(Body::from_stream(stream));
         response

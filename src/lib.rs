@@ -1344,7 +1344,7 @@ async fn ollama_streaming(
                 return error_response("upstream returned invalid JSON", StatusCode::BAD_GATEWAY)
             }
         };
-        let final_value = ollama_final_from_openai(&data, &model, generate);
+        let mut final_value = ollama_final_from_openai(&data, &model, generate);
         let content = if generate {
             final_value
                 .get("response")
@@ -1359,6 +1359,14 @@ async fn ollama_streaming(
                 .unwrap_or("")
                 .to_string()
         };
+        if generate {
+            final_value["response"] = Value::String(String::new());
+        } else if let Some(message) = final_value
+            .get_mut("message")
+            .and_then(Value::as_object_mut)
+        {
+            message.insert("content".to_string(), Value::String(String::new()));
+        }
         let first = if generate {
             json!({
                 "model": model,

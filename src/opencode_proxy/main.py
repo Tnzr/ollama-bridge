@@ -708,11 +708,34 @@ def _read_pid():
         return None
 
 
+def _check_listen_available(host, port):
+    probe = None
+    try:
+        probe = socket.create_server((host, port))
+    except OSError as e:
+        print(f"[proxy] error: cannot listen on {host}:{port}: {e}", file=sys.stderr)
+        return False
+    finally:
+        if probe is not None:
+            probe.close()
+    return True
+
+
 def cmd_start(argv):
     pid = _read_pid()
     if pid and _pid_running(pid):
         print(f"opencode-proxy already running (pid {pid})")
         return 0
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        validate_listen_host(args.host, args.allow_remote)
+        configure(args)
+    except ConfigError as e:
+        print(f"[proxy] error: {e}", file=sys.stderr)
+        return 2
+    if not _check_listen_available(args.host, args.port):
+        return 1
     log = secure_append_file(LOGFILE)
     proc = subprocess.Popen(
         [sys.executable, "-m", "opencode_proxy.main", "run"] + argv,
@@ -722,6 +745,14 @@ def cmd_start(argv):
         start_new_session=True,
         cwd="/",
     )
+    time.sleep(0.2)
+    if proc.poll() is not None:
+        try:
+            os.remove(PIDFILE)
+        except OSError:
+            pass
+        print(f"opencode-proxy exited during startup; check log: {LOGFILE}", file=sys.stderr)
+        return 1
     secure_write(PIDFILE, str(proc.pid))
     print(f"opencode-proxy started (pid {proc.pid}), log: {LOGFILE}")
     print("listening on http://127.0.0.1:11434 - point ProtoFlow there")

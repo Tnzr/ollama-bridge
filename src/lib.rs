@@ -764,17 +764,23 @@ pub fn ollama_messages_to_openai(messages: &Value) -> Value {
                     .and_then(Value::as_str)
                     .or_else(|| object.get("name").and_then(Value::as_str))
                     .map(str::to_string);
-                let tool_call_id = tool_name
-                    .and_then(|name| {
-                        tool_ids.get_mut(&name).and_then(|ids| {
-                            if ids.is_empty() {
-                                None
-                            } else {
-                                Some(ids.remove(0))
-                            }
-                        })
+                let tool_call_id = if let Some(name) = tool_name {
+                    tool_ids.get_mut(&name).and_then(|ids| {
+                        if ids.is_empty() {
+                            None
+                        } else {
+                            Some(ids.remove(0))
+                        }
                     })
-                    .unwrap_or_else(|| "call_ollama_tool_result".to_string());
+                } else if tool_ids.values().map(Vec::len).sum::<usize>() == 1 {
+                    tool_ids
+                        .values_mut()
+                        .find(|ids| !ids.is_empty())
+                        .map(|ids| ids.remove(0))
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| "call_ollama_tool_result".to_string());
                 object.insert("tool_call_id".to_string(), json!(tool_call_id));
             }
             object.remove("tool_name");
@@ -2107,6 +2113,16 @@ mod tests {
             converted["message"]["tool_calls"][0]["function"]["arguments"],
             json!({"city":"Paris"})
         );
+    }
+
+    #[test]
+    fn unnamed_single_tool_result_uses_pending_call_id() {
+        let out = ollama_messages_to_openai(&json!([
+            {"role":"assistant","tool_calls":[{"function":{"name":"lookup","arguments":{"city":"Paris"}}}]},
+            {"role":"tool","content":"18C"}
+        ]));
+        let call_id = out[0]["tool_calls"][0]["id"].clone();
+        assert_eq!(out[1]["tool_call_id"], call_id);
     }
 
     #[test]

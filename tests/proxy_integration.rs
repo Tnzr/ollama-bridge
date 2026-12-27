@@ -40,6 +40,9 @@ fn non_streaming_response(payload: &Value) -> Value {
 }
 
 async fn upstream_chat(State(state): State<UpstreamState>, Json(payload): Json<Value>) -> Response {
+    if payload.get("model").and_then(Value::as_str) == Some("json-only") {
+        return Json(non_streaming_response(&payload)).into_response();
+    }
     if payload.get("model").and_then(Value::as_str) == Some("redirect-me") {
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::FOUND;
@@ -318,4 +321,58 @@ async fn request_body_limit_is_enforced() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn json_only_upstream_is_synthesized_for_streaming_clients() {
+    let (release_tx, release_rx) = oneshot::channel();
+    drop(release_tx);
+    let upstream_addr = spawn_server(upstream_app(release_rx)).await;
+    let proxy_addr = spawn_server(build_router(proxy_config(upstream_addr).await).unwrap()).await;
+
+    let response = client()
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&json!({"model":"json-only","messages":[],"stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = response.text().await.unwrap();
+    assert!(text.contains("chat.completion.chunk"));
+    assert!(text.contains("proxied"));
+    assert!(text.contains("data: [DONE]"));
+
+    let response = client()
+        .post(format!("http://{proxy_addr}/api/chat"))
+        .json(&json!({"model":"json-only","messages":[],"stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = response.text().await.unwrap();
+    assert!(text.contains("\"content\":\"proxied\""));
+    assert!(text.contains("\"done\":true"));
+}
+
+#[tokio::test]
+async fn openai_stream_options_are_forwarded() {
+    let (release_tx, release_rx) = oneshot::channel();
+    let upstream_addr = spawn_server(upstream_app(release_rx)).await;
+    let proxy_addr = spawn_server(build_router(proxy_config(upstream_addr).await).unwrap()).await;
+
+    let response = client()
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .json(&json!({
+            "model":"usage-test",
+            "messages":[],
+            "stream":true,
+            "stream_options":{"include_usage":true}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    release_tx.send(()).unwrap();
+    let text = response.text().await.unwrap();
+    assert!(text.contains("\"completion_tokens\":2"));
 }

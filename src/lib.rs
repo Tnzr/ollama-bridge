@@ -839,6 +839,90 @@ async fn openai_non_streaming(state: AppState, mut payload: Value) -> Response {
     }
 }
 
+fn response_is_json(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            let value = value.to_ascii_lowercase();
+            value.starts_with("application/json") || value.contains("+json")
+        })
+        .unwrap_or(false)
+}
+
+fn openai_response_to_stream_chunk(data: &Value, default_model: &str) -> Value {
+    let choice = data
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    json!({
+        "id": data.get("id").cloned().unwrap_or_else(|| json!("chatcmpl-proxy")),
+        "object": "chat.completion.chunk",
+        "created": data.get("created").cloned().unwrap_or_else(|| json!(0)),
+        "model": data.get("model").cloned().unwrap_or_else(|| json!(default_model)),
+        "choices": [{
+            "index": 0,
+            "delta": choice.get("message").cloned().unwrap_or_else(|| json!({"role": "assistant", "content": ""})),
+            "finish_reason": choice.get("finish_reason").cloned().unwrap_or_else(|| json!("stop")),
+        }],
+    })
+}
+
+#[derive(Debug, Default)]
+struct SsePassThroughFilter {
+    buffer: BytesMut,
+    saw_error: bool,
+}
+
+impl SsePassThroughFilter {
+    fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.buffer.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some(position) = find_sse_boundary(&self.buffer) {
+            let event = self.buffer.split_to(position.0 + position.1).to_vec();
+            events.push(self.filter_event(&event));
+        }
+        events
+    }
+
+    fn finish(mut self) -> Vec<Vec<u8>> {
+        if self.buffer.is_empty() {
+            Vec::new()
+        } else {
+            let event = self.buffer.split().to_vec();
+            vec![self.filter_event(&event)]
+        }
+    }
+
+    fn filter_event(&mut self, raw: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(raw);
+        let data_parts: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|data| data.strip_prefix(' ').unwrap_or(data).trim_end())
+            .collect();
+        let data = data_parts.join("\n");
+        let error_event = text.lines().any(|line| {
+            line.strip_prefix("event:")
+                .map(|event| event.trim().eq_ignore_ascii_case("error"))
+                .unwrap_or(false)
+        });
+        let json_error = serde_json::from_str::<Value>(&data)
+            .ok()
+            .and_then(|value| value.get("error").cloned())
+            .is_some();
+        if error_event || json_error {
+            self.saw_error = true;
+            redact_bytes(raw)
+        } else {
+            raw.to_vec()
+        }
+    }
+}
+
 async fn openai_streaming_passthrough(state: AppState, mut payload: Value) -> Response {
     payload
         .as_object_mut()
@@ -852,19 +936,71 @@ async fn openai_streaming_passthrough(state: AppState, mut payload: Value) -> Re
     if !response.status().is_success() {
         return upstream_error(response).await;
     }
+    if response_is_json(&response) {
+        let body = match read_limited_response(response, MAX_RESPONSE_BYTES).await {
+            Ok(body) => body,
+            Err(message) => return error_response(message, StatusCode::BAD_GATEWAY),
+        };
+        let data = match serde_json::from_slice::<Value>(&body) {
+            Ok(data) => data,
+            Err(_) => {
+                return error_response("upstream returned invalid JSON", StatusCode::BAD_GATEWAY)
+            }
+        };
+        let chunk = openai_response_to_stream_chunk(&data, &state.config.default_model);
+        let body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string())
+        );
+        let mut response = (StatusCode::OK, body).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        response.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        return response;
+    }
     let stream = async_stream::stream! {
         let mut total = 0usize;
+        let mut interrupted = false;
+        let mut filter = SsePassThroughFilter::default();
         let mut upstream = response.bytes_stream();
         while let Some(chunk) = upstream.next().await {
             match chunk {
                 Ok(bytes) => {
                     total += bytes.len();
                     if total > MAX_RESPONSE_BYTES {
+                        interrupted = true;
                         break;
                     }
-                    yield Ok::<Bytes, std::io::Error>(bytes);
+                    for event in filter.push(&bytes) {
+                        yield Ok::<Bytes, std::io::Error>(Bytes::from(event));
+                    }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    interrupted = true;
+                    break;
+                }
+            }
+        }
+        if interrupted {
+            let error = json!({"error": {"message": "upstream stream interrupted", "type": "upstream_error"}});
+            yield Ok::<Bytes, std::io::Error>(Bytes::from(format!(
+                "data: {}\n\n",
+                serde_json::to_string(&error).unwrap_or_else(|_| "{}".to_string())
+            )));
+        } else {
+            for event in filter.finish() {
+                yield Ok::<Bytes, std::io::Error>(Bytes::from(event));
             }
         }
     };
@@ -886,12 +1022,20 @@ async fn openai_streaming_passthrough(state: AppState, mut payload: Value) -> Re
     response
 }
 
+fn redacted_json_value(value: &Value) -> Value {
+    let raw = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let redacted = redact_bytes(&raw);
+    serde_json::from_slice(&redacted)
+        .unwrap_or_else(|_| json!({"error": "upstream error redacted"}))
+}
+
 #[derive(Debug)]
 pub struct SseOllamaTransformer {
     buffer: BytesMut,
     model: String,
     generate: bool,
     sent_final: bool,
+    saw_error: bool,
     usage: Value,
 }
 
@@ -902,6 +1046,7 @@ impl SseOllamaTransformer {
             model: model.into(),
             generate,
             sent_final: false,
+            saw_error: false,
             usage: json!({}),
         }
     }
@@ -922,66 +1067,70 @@ impl SseOllamaTransformer {
             let event = self.buffer.split().to_vec();
             out.extend(self.handle_event(&event));
         }
-        if !self.sent_final {
+        if !self.sent_final && !self.saw_error {
             out.push(self.final_value());
         }
         out
     }
 
+    pub fn sent_final(&self) -> bool {
+        self.sent_final
+    }
+
     fn handle_event(&mut self, raw: &[u8]) -> Vec<Value> {
         let mut out = Vec::new();
         let text = String::from_utf8_lossy(raw);
-        for line in text.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                if !self.sent_final {
-                    out.push(self.final_value());
-                }
-                continue;
-            }
-            let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
-                self.usage = usage.clone();
-            }
-            let choice = match chunk
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|choices| choices.first())
-            {
-                Some(choice) => choice,
-                None => continue,
-            };
-            let delta = choice.get("delta").cloned().unwrap_or_else(|| json!({}));
-            let content = delta.get("content").and_then(Value::as_str).unwrap_or("");
-            if !content.is_empty() {
-                if self.generate {
-                    out.push(json!({
-                        "model": self.model,
-                        "created_at": utc_now(),
-                        "response": content,
-                        "done": false,
-                    }));
-                } else {
-                    out.push(json!({
-                        "model": self.model,
-                        "created_at": utc_now(),
-                        "message": {"role": "assistant", "content": content},
-                        "done": false,
-                    }));
-                }
-            }
-            if choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .is_some()
-                && !self.sent_final
-            {
+        let data_parts: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|data| data.strip_prefix(' ').unwrap_or(data).trim_end())
+            .collect();
+        if data_parts.is_empty() {
+            return out;
+        }
+        let data = data_parts.join("\n");
+        if data == "[DONE]" {
+            if !self.sent_final && !self.saw_error {
                 out.push(self.final_value());
+            }
+            return out;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(&data) else {
+            return out;
+        };
+        if chunk.get("error").is_some() {
+            self.saw_error = true;
+            out.push(redacted_json_value(&chunk));
+            return out;
+        }
+        if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
+            self.usage = usage.clone();
+        }
+        let choice = match chunk
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+        {
+            Some(choice) => choice,
+            None => return out,
+        };
+        let delta = choice.get("delta").cloned().unwrap_or_else(|| json!({}));
+        let content = delta.get("content").and_then(Value::as_str).unwrap_or("");
+        if !content.is_empty() {
+            if self.generate {
+                out.push(json!({
+                    "model": self.model,
+                    "created_at": utc_now(),
+                    "response": content,
+                    "done": false,
+                }));
+            } else {
+                out.push(json!({
+                    "model": self.model,
+                    "created_at": utc_now(),
+                    "message": {"role": "assistant", "content": content},
+                    "done": false,
+                }));
             }
         }
         out
@@ -1031,6 +1180,44 @@ fn find_sse_boundary(buffer: &BytesMut) -> Option<(usize, usize)> {
         })
 }
 
+fn ollama_final_from_openai(data: &Value, model: &str, generate: bool) -> Value {
+    let mut final_value = openai_resp_to_ollama(data, model);
+    if generate {
+        let content = final_value
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(object) = final_value.as_object_mut() {
+            object.remove("message");
+            object.insert("response".to_string(), Value::String(content));
+        }
+    }
+    final_value
+}
+
+fn ndjson_response(values: Vec<Value>) -> Response {
+    let stream = futures_util::stream::iter(values.into_iter().map(|value| {
+        let mut line = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+        line.push(b'\n');
+        Ok::<Bytes, std::io::Error>(Bytes::from(line))
+    }));
+    let mut response = Response::new(axum::body::Body::from_stream(stream));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
 async fn ollama_non_streaming(
     state: AppState,
     path: String,
@@ -1058,19 +1245,7 @@ async fn ollama_non_streaming(
         Ok(data) => data,
         Err(_) => return error_response("upstream returned invalid JSON", StatusCode::BAD_GATEWAY),
     };
-    let mut final_value = openai_resp_to_ollama(&data, &model);
-    if path == "/api/generate" {
-        let content = final_value
-            .get("message")
-            .and_then(|message| message.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if let Some(object) = final_value.as_object_mut() {
-            object.remove("message");
-            object.insert("response".to_string(), Value::String(content));
-        }
-    }
+    let final_value = ollama_final_from_openai(&data, &model, path == "/api/generate");
     let _ = payload;
     json_response(final_value, StatusCode::OK)
 }
@@ -1092,14 +1267,65 @@ async fn ollama_streaming(
     if !response.status().is_success() {
         return upstream_error(response).await;
     }
+    if response_is_json(&response) {
+        let body = match read_limited_response(response, MAX_RESPONSE_BYTES).await {
+            Ok(body) => body,
+            Err(message) => return error_response(message, StatusCode::BAD_GATEWAY),
+        };
+        let data = match serde_json::from_slice::<Value>(&body) {
+            Ok(data) => data,
+            Err(_) => {
+                return error_response("upstream returned invalid JSON", StatusCode::BAD_GATEWAY)
+            }
+        };
+        let final_value = ollama_final_from_openai(&data, &model, generate);
+        let content = if generate {
+            final_value
+                .get("response")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            final_value
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let first = if generate {
+            json!({
+                "model": model,
+                "created_at": utc_now(),
+                "response": content,
+                "done": false,
+            })
+        } else {
+            json!({
+                "model": model,
+                "created_at": utc_now(),
+                "message": {"role": "assistant", "content": content},
+                "done": false,
+            })
+        };
+        return ndjson_response(vec![first, final_value]);
+    }
     let stream = async_stream::stream! {
         let mut transformer = SseOllamaTransformer::new(model, generate);
         let mut upstream = response.bytes_stream();
         let mut total = 0usize;
+        let mut interrupted = false;
         while let Some(chunk) = upstream.next().await {
-            let Ok(chunk) = chunk else { break };
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    interrupted = true;
+                    break;
+                }
+            };
             total += chunk.len();
             if total > MAX_RESPONSE_BYTES {
+                interrupted = true;
                 break;
             }
             for value in transformer.push(&chunk) {
@@ -1109,11 +1335,21 @@ async fn ollama_streaming(
                 yield Ok::<Bytes, std::io::Error>(bytes.freeze());
             }
         }
-        for value in transformer.finish() {
-            let line = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
-            let mut bytes = BytesMut::from(&line[..]);
-            bytes.extend_from_slice(b"\n");
-            yield Ok::<Bytes, std::io::Error>(bytes.freeze());
+        if interrupted {
+            if !transformer.sent_final() {
+                let value = json!({"error": "upstream stream interrupted"});
+                let line = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+                let mut bytes = BytesMut::from(&line[..]);
+                bytes.extend_from_slice(b"\n");
+                yield Ok::<Bytes, std::io::Error>(bytes.freeze());
+            }
+        } else {
+            for value in transformer.finish() {
+                let line = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+                let mut bytes = BytesMut::from(&line[..]);
+                bytes.extend_from_slice(b"\n");
+                yield Ok::<Bytes, std::io::Error>(bytes.freeze());
+            }
         }
     };
     let mut response = Response::new(axum::body::Body::from_stream(stream));
@@ -1520,6 +1756,49 @@ data: [DONE]
             2
         );
         assert!(transformer.finish().is_empty());
+    }
+
+    #[test]
+    fn sse_transformer_waits_for_late_usage_and_joins_data_lines() {
+        let mut transformer = SseOllamaTransformer::new("model-x", false);
+        let first = transformer.push(
+            br#"data: {"choices":[{"delta":{"content":
+data: "hello"},"finish_reason":"stop"}]}
+
+"#,
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["message"]["content"], "hello");
+        assert!(!first.iter().any(|value| value["done"] == true));
+
+        let second = transformer.push(
+            br#"data: {"choices":[],"usage":{"completion_tokens":7,"prompt_tokens":8}}
+
+data: [DONE]
+
+"#,
+        );
+        let final_value = second
+            .iter()
+            .find(|value| value["done"] == true)
+            .expect("final record");
+        assert_eq!(final_value["eval_count"], 7);
+        assert_eq!(final_value["prompt_eval_count"], 8);
+    }
+
+    #[test]
+    fn sse_error_events_are_redacted() {
+        let mut filter = SsePassThroughFilter::default();
+        let events = filter.push(
+            br#"data: {"error":{"message":"Bearer abcdef1234567890 failed"}}
+
+"#,
+        );
+        assert_eq!(events.len(), 1);
+        let text = String::from_utf8(events[0].clone()).unwrap();
+        assert!(!text.contains("abcdef1234567890"));
+        assert!(text.contains("[redacted]"));
+        assert!(filter.saw_error);
     }
 
     #[test]

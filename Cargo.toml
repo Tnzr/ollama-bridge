@@ -1,0 +1,64 @@
+[package]
+name = "ollama-bridge"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Local Ollama and OpenAI-compatible proxy bridging local tools to multiple OpenAI-compatible providers"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Tnzr/ollama-bridge"
+keywords = ["ollama", "openai", "llm", "proxy", "protoflow"]
+categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
+include = [
+  "/Cargo.lock",
+  "/LICENSE",
+  "/README.md",
+  "/SECURITY.md",
+  "src/lib.rs",
+  "src/main.rs",
+  "src/bin/opencode-proxy.rs",
+  "tests/proxy_integration.rs",
+]
+
+[lib]
+name = "ollama_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ollama-bridge"
+path = "src/main.rs"
+
+[[bin]]
+name = "opencode-proxy"
+path = "src/bin/opencode-proxy.rs"
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = { version = "0.7", features = ["http1"] }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+time = { version = "0.3", features = ["formatting", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["process", "signal"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+opt-level = 3

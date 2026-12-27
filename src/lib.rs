@@ -862,10 +862,11 @@ pub fn openai_resp_to_ollama(data: &Value, model: &str) -> Result<Value, String>
     let tool_calls = upstream_message
         .get("tool_calls")
         .filter(|calls| {
-            calls
-                .as_array()
-                .map(|calls| !calls.is_empty())
-                .unwrap_or(true)
+            !calls.is_null()
+                && calls
+                    .as_array()
+                    .map(|calls| !calls.is_empty())
+                    .unwrap_or(true)
         })
         .map(openai_tool_calls_to_ollama)
         .transpose()?;
@@ -2395,6 +2396,19 @@ data: [DONE]
             redact_bytes_with_secret(br#"{"error":"upstream rejected abc123"}"#, Some("abc123"));
         assert!(!short.windows(6).any(|window| window == b"abc123"));
         assert!(String::from_utf8_lossy(&short).contains("[redacted]"));
+    }
+
+    #[test]
+    fn openai_response_with_null_tool_calls_returns_text() {
+        let data = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "plain answer", "tool_calls": null},
+                "finish_reason": "stop"
+            }]
+        });
+        let converted = openai_resp_to_ollama(&data, "model-x").unwrap();
+        assert_eq!(converted["message"]["content"], "plain answer");
+        assert!(converted["message"].get("tool_calls").is_none());
     }
 
     #[test]

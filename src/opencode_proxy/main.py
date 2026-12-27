@@ -608,8 +608,12 @@ class Handler(BaseHTTPRequestHandler):
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if path == "/api/generate":
             chunk = {"model": model, "created_at": now, "response": final["response"], "done": False}
+            final["response"] = ""
         else:
-            chunk = {"model": model, "created_at": now, "message": final["message"], "done": False}
+            chunk = {"model": model, "created_at": now, "message": dict(final["message"]), "done": False}
+            final_message = dict(final["message"])
+            final_message["content"] = ""
+            final["message"] = final_message
         self.wfile.write((json.dumps(chunk, separators=(",", ":")) + "\n").encode())
         self.wfile.write((json.dumps(final, separators=(",", ":")) + "\n").encode())
 

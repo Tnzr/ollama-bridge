@@ -18,6 +18,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -28,6 +29,8 @@ VERSION = "1.2.0"
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_ERROR_BYTES = 4 * 1024
+REQUEST_TIMEOUT_SECONDS = 30
+MAX_WORKERS = 64
 TOKEN_RE = re.compile(rb"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 
 UPSTREAMS = {
@@ -401,9 +404,33 @@ def openai_resp_to_ollama(data, model):
     }
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, handler_class, max_workers=MAX_WORKERS):
+        self._worker_slots = threading.BoundedSemaphore(max_workers)
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        self._worker_slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_slots.release()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"opencode-proxy/{VERSION}"
     protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
 
     def log_message(self, fmt, *args):
         clean_args = tuple(str(a).split("?")[0] if isinstance(a, str) else a for a in args)
@@ -639,7 +666,7 @@ def serve(argv=None):
         print(f"[proxy] WARNING: no credentials found for upstream '{CFG.upstream}'.", file=sys.stderr)
         print(f"[proxy] Set {CFG.key_env} or store a key in ~/.local/share/opencode/auth.json.", file=sys.stderr)
 
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server = BoundedThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[proxy] listening on http://{args.host}:{args.port} -> {CFG.base} (upstream: {CFG.upstream}, model: {CFG.default_model})")
     print(f"[proxy] auth: {'key loaded' if CFG.api_key else 'NO KEY'}")
     try:
